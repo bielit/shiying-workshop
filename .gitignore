@@ -1,0 +1,39 @@
+# Local application and Android SDK state
+/desktop/data/
+/desktop/runtime/
+/desktop/.local/
+/android/.local/
+/android/.gradle/
+/android/.kotlin/
+/android/app/build/
+/android/local.properties
+
+# Packages, signing material and local credentials
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+*.pfx
+*cookies*.txt
+*.cookie
+*.secret
+.env
+.env.*
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editor, operating system and temporary files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak

@@ -1,0 +1,62 @@
+package cn.shiying.workshop.data
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+
+class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 5) {
+    init { setWriteAheadLoggingEnabled(true) }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        db.setForeignKeyConstraintsEnabled(true)
+        db.rawQuery("PRAGMA busy_timeout=5000", null).use { it.moveToFirst() }
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE batches(id TEXT PRIMARY KEY, created INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE sources(id TEXT PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES batches(id), title TEXT NOT NULL, kind TEXT NOT NULL)")
+        db.execSQL("""CREATE TABLE jobs(
+            id TEXT PRIMARY KEY, source_id TEXT NOT NULL REFERENCES sources(id),
+            state TEXT NOT NULL, stage TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
+            updated INTEGER NOT NULL, options TEXT NOT NULL, details TEXT NOT NULL DEFAULT '{}')""")
+        db.execSQL("CREATE INDEX job_queue ON jobs(state, updated)")
+        db.execSQL("CREATE TABLE checkpoints(job_id TEXT PRIMARY KEY REFERENCES jobs(id), attempt INTEGER NOT NULL, data TEXT NOT NULL)")
+        db.execSQL("""CREATE TABLE assets(
+            id TEXT PRIMARY KEY, owner TEXT NOT NULL, uri TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, duration INTEGER,
+            pending INTEGER NOT NULL, created INTEGER NOT NULL,
+            category TEXT NOT NULL DEFAULT 'media', source_url TEXT, display_folder TEXT, folder_uri TEXT, UNIQUE(owner))""")
+        db.execSQL("CREATE TABLE settings(name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execSQL("""CREATE TABLE submissions(id TEXT PRIMARY KEY, device TEXT NOT NULL,
+            batch_id TEXT, fingerprint TEXT NOT NULL, created INTEGER NOT NULL)""")
+        createDiagnosticTable(db)
+        createHistoryTable(db)
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        require(oldVersion in 1..4 && newVersion in 2..5 && oldVersion < newVersion)
+        if (oldVersion < 2) createDiagnosticTable(db)
+        if (oldVersion < 3 && newVersion >= 3) createHistoryTable(db)
+        if (oldVersion < 4 && newVersion >= 4) {
+            db.execSQL("ALTER TABLE assets ADD COLUMN category TEXT NOT NULL DEFAULT 'media'")
+            db.execSQL("ALTER TABLE assets ADD COLUMN source_url TEXT")
+            db.execSQL("ALTER TABLE assets ADD COLUMN display_folder TEXT")
+        }
+        if (oldVersion < 5 && newVersion >= 5) db.execSQL("ALTER TABLE assets ADD COLUMN folder_uri TEXT")
+    }
+
+    fun deleteJob(db: SQLiteDatabase, jobId: String) {
+        db.delete("checkpoints", "job_id=?", arrayOf(jobId))
+        db.delete("jobs", "id=?", arrayOf(jobId))
+    }
+
+    private fun createHistoryTable(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE parse_history(
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, source_url TEXT NOT NULL, is_x INTEGER NOT NULL,
+            item_count INTEGER NOT NULL, items_json TEXT NOT NULL, created_at INTEGER NOT NULL)""")
+    }
+
+    private fun createDiagnosticTable(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE recent_diagnostic(id INTEGER PRIMARY KEY CHECK(id=1), details TEXT NOT NULL)")
+    }
+}

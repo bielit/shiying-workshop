@@ -1,0 +1,215 @@
+{
+  "version": "v1",
+  "advanced": {
+    "maxWidth": {
+      "type": "integer",
+      "title": "最大宽度",
+      "minimum": 2,
+      "maximum": 3840
+    },
+    "maxHeight": {
+      "type": "integer",
+      "title": "最大高度",
+      "minimum": 2,
+      "maximum": 3840
+    },
+    "videoKbps": {
+      "type": "integer",
+      "title": "视频码率",
+      "minimum": 100,
+      "maximum": 50000
+    },
+    "fps": {
+      "type": "integer",
+      "title": "每秒帧数",
+      "minimum": 1,
+      "maximum": 60
+    },
+    "startMs": {
+      "type": "integer",
+      "title": "开始时间",
+      "minimum": 0
+    },
+    "endMs": {
+      "type": "integer",
+      "title": "结束时间",
+      "minimum": 1
+    },
+    "durationMs": {
+      "type": "integer",
+      "title": "片段时长",
+      "minimum": 1
+    },
+    "gifWidth": {
+      "type": "integer",
+      "title": "动图宽度",
+      "minimum": 64,
+      "maximum": 960
+    }
+  },
+  "presets": [
+    {
+      "id": "mp4_hd",
+      "name": "通用高清 MP4",
+      "description": "兼容的轨道直接保留，默认最高 1080p、60 帧。",
+      "defaults": {
+        "maxWidth": 1920,
+        "maxHeight": 1080,
+        "fps": 60
+      },
+      "advanced": [
+        "maxWidth",
+        "maxHeight",
+        "videoKbps",
+        "fps",
+        "startMs",
+        "endMs",
+        "durationMs"
+      ],
+      "limits": {},
+      "output": {
+        "container": "mp4",
+        "videoCodec": "h264",
+        "profile": "high",
+        "level": "4.2",
+        "pixelFormat": "yuv420p",
+        "crf": 20,
+        "maxRateKbps": 12000,
+        "bufferKbps": 24000,
+        "audioCodec": "aac",
+        "audioProfile": "LC",
+        "audioKbps": 160,
+        "sampleRate": 48000,
+        "channels": 2,
+        "faststart": true
+      }
+    },
+    {
+      "id": "mp4_chat",
+      "name": "微信/QQ 畅发瘦身版",
+      "description": "默认最高 720p，一分钟带声音的视频约 11 MB。",
+      "defaults": {
+        "maxWidth": 1280,
+        "maxHeight": 720,
+        "videoKbps": 1400,
+        "fps": 30
+      },
+      "advanced": [
+        "maxWidth",
+        "maxHeight",
+        "videoKbps",
+        "fps",
+        "startMs",
+        "endMs",
+        "durationMs"
+      ],
+      "limits": {},
+      "output": {
+        "container": "mp4",
+        "videoCodec": "h264",
+        "profile": "main",
+        "level": "3.1",
+        "pixelFormat": "yuv420p",
+        "maxRateKbps": 1800,
+        "bufferKbps": 3600,
+        "audioCodec": "aac",
+        "audioProfile": "LC",
+        "audioKbps": 96,
+        "sampleRate": 48000,
+        "channels": 2,
+        "faststart": true
+      }
+    },
+    {
+      "id": "audio_mp3",
+      "name": "仅提取音频 MP3",
+      "description": "导出 320 kbps 音频，音质取决于原始录音。",
+      "defaults": {},
+      "advanced": [
+        "startMs",
+        "endMs",
+        "durationMs"
+      ],
+      "limits": {},
+      "output": {
+        "container": "mp3",
+        "audioCodec": "mp3",
+        "audioKbps": 320,
+        "sampleRate": 44100,
+        "channels": 2,
+        "id3Version": 3
+      }
+    },
+    {
+      "id": "audio_m4a",
+      "name": "仅提取音频 M4A",
+      "description": "兼容的 AAC 音轨直接保留，其余转换为 192 kbps AAC。",
+      "defaults": {},
+      "advanced": [
+        "startMs",
+        "endMs",
+        "durationMs"
+      ],
+      "limits": {},
+      "output": {
+        "container": "ipod",
+        "extension": "m4a",
+        "audioCodec": "aac",
+        "audioProfile": "LC",
+        "audioKbps": 192,
+        "sampleRate": 48000,
+        "channels": 2,
+        "faststart": true
+      }
+    },
+    {
+      "id": "gif_clip",
+      "name": "导出动图 GIF",
+      "description": "默认截取开头 5 秒，循环播放。",
+      "defaults": {
+        "startMs": 0,
+        "durationMs": 5000,
+        "fps": 12,
+        "gifWidth": 480
+      },
+      "advanced": [
+        "gifWidth",
+        "fps",
+        "startMs",
+        "endMs",
+        "durationMs"
+      ],
+      "limits": {
+        "fps": {
+          "maximum": 30
+        },
+        "durationMs": {
+          "minimum": 100,
+          "maximum": 30000
+        }
+      },
+      "output": {
+        "container": "gif",
+        "loop": 0,
+        "paletteMode": "diff",
+        "dither": "sierra2_4a"
+      }
+    },
+    {
+      "id": "source_copy",
+      "name": "原画无损封装",
+      "description": "保留所选轨道的原始编码，自动选择 MP4 或 MKV。",
+      "defaults": {},
+      "advanced": [],
+      "limits": {},
+      "output": {
+        "containers": [
+          "mp4",
+          "matroska"
+        ],
+        "videoCodec": "copy",
+        "audioCodec": "copy"
+      }
+    }
+  ]
+}

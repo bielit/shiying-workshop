@@ -1,0 +1,267 @@
+import math
+import queue
+import subprocess
+import threading
+import uuid
+from pathlib import Path
+
+from .contracts import PRESETS, SPEC
+from .download import Control, digest
+from .errors import MediaError, describe, redact_diagnostic
+from .probe import NO_WINDOW, probe
+from .progress import Progress
+
+
+def options(preset, advanced, length):
+    if preset not in PRESETS or not isinstance(advanced,dict):
+        raise MediaError("PARAMETER")
+    spec = PRESETS[preset]
+    for k,v in advanced.items():
+        if k not in spec["advanced"] or type(v) is not int:
+            raise MediaError("PARAMETER")
+        limits = {**SPEC["advanced"][k],**spec["limits"].get(k,{})}
+        if v<limits["minimum"] or v>limits.get("maximum",v):
+            raise MediaError("PARAMETER")
+    if {"durationMs","endMs"} <= advanced.keys():
+        raise MediaError("PARAMETER")
+    args = {**spec["defaults"],**advanced}
+    start = args.get("startMs",0)
+    end = advanced.get("endMs",start+args["durationMs"] if "durationMs" in args else length)
+    if length and end:
+        end = min(end,length)
+    duration = end-start if end else None
+    if duration is not None and duration<=0 or (preset=="gif_clip" and not 100<=duration<=30000):
+        raise MediaError("PARAMETER")
+    return args,start,duration
+
+
+def aac_ok(a):
+    return (a["codec"]=="aac" and a["profile"].lower() in ("lc","aac lc","aac-lc")
+            and a["channels"] in (1,2) and a["rate"] in (44100,48000))
+
+
+def build(preset, video_path, info, work, advanced=None, *, audio_path=None, audio_info=None,
+          audio_index=None, binary="ffmpeg"):
+    advanced = advanced or {}
+    v = next(iter(info["video"]),None)
+    audios = (audio_info if audio_path else info)["audio"]
+    a = next((s for s in audios if audio_index is None or s["index"]==audio_index),None)
+    if audio_index is not None and a is None:
+        raise MediaError("FORMAT_CHANGED")
+    audio_only = preset in ("audio_mp3","audio_m4a")
+    if audio_only and not a:
+        raise MediaError("NO_AUDIO")
+    if not audio_only and not v:
+        raise MediaError("NO_MEDIA")
+    vlen = (v and v.get("durationMs")) or info["durationMs"]
+    alen = (a and a.get("durationMs")) or (audio_info or info)["durationMs"]
+    length = alen if audio_only else max(vlen,alen if a and preset!="gif_clip" else 0)
+    args,start,duration = options(preset,advanced,length)
+    clip = preset=="gif_clip" or bool({"startMs","endMs","durationMs"} & advanced.keys())
+    if clip and not duration and not start:
+        raise MediaError("PARAMETER")
+    root = Path(work).resolve()
+    token = uuid.uuid4().hex
+    prefix = [str(binary),"-hide_banner","-nostdin","-n","-v","error","-nostats","-stats_period","0.5",
+              "-progress","pipe:1"]
+    def input_args(path,trim=True):
+        if "://" in str(path):
+            raise MediaError("PARAMETER")
+        cut = (["-ss",f"{start/1000:.3f}"] + (["-t",f"{duration/1000:.3f}"] if duration else [])
+               if clip and trim else [])
+        return cut+["-protocol_whitelist","file,pipe","-i",str(Path(path).resolve())]
+    inputs = prefix+input_args(video_path)
+    if audio_path and preset!="gif_clip":
+        inputs += ["-isync","0"]+input_args(audio_path)
+    common = ["-sn","-dn","-map_chapters","-1","-map_metadata","-1"]
+    vm = ["-map",f"0:{v['index']}"] if v else []
+    am = ["-map",f"{1 if audio_path else 0}:{a['index']}"] if a else ["-an"]
+    reason = []
+    strategy = "兼容重编码"
+    ext = "mp4"
+    fast = ["-movflags","+faststart"]
+    vf = []
+    width = height = None
+    expected_video = expected_audio = None
+    if not audio_only:
+        dw,dh = v["width"]*(v["sar"] or 1),v["height"]
+        if v["rotation"]%180:
+            dw,dh = dh,dw
+    def even(n):
+        return max(2,math.floor(n/2+1e-8)*2)
+    if preset=="gif_clip":
+        ext = "gif"
+        width = args["gifWidth"]
+        height = max(1,round(width*dh/dw))
+        filters = f"fps={args['fps']},scale={width}:{height}:flags=lanczos,setsar=1"
+        palette = root/(token+".palette.png")
+        first = inputs + vm + common + ["-vf",filters+",palettegen=stats_mode=diff","-frames:v","1",
+                                         "-update","1","-f","image2",str(palette)]
+        second = inputs + input_args(palette,False) + common + [
+            "-filter_complex",f"[0:{v['index']}]{filters}[v];[v][1:v:0]paletteuse=dither=sierra2_4a[g]",
+            "-map","[g]","-an","-loop","0","-f","gif"]
+        commands = [first,second]
+        expected_video = "gif"
+    elif preset=="source_copy":
+        mp4 = v["codec"]=="h264" and (not a or a["codec"]=="aac")
+        ext = "mp4" if mp4 else "mkv"
+        commands = [inputs+vm+am+common+["-c","copy"]+(fast if mp4 else [])+["-f","mp4" if mp4 else "matroska"]]
+        strategy,reason = "极速封装",["保留所选轨道的原始编码"]
+        expected_video,expected_audio = v["codec"],a["codec"] if a else None
+    elif audio_only:
+        copy = preset=="audio_m4a" and aac_ok(a) and not clip
+        ext = "mp3" if preset=="audio_mp3" else "m4a"
+        if ext=="mp3":
+            codec = ["-c:a","libmp3lame","-b:a","320k","-ar","44100","-ac","2","-id3v2_version","3","-f","mp3"]
+        else:
+            codec = (["-c:a","copy"] if copy else aac_args(192)) + fast + ["-f","ipod"]
+        if copy:
+            strategy,reason = "极速封装",["所选音轨已是兼容的 AAC"]
+        commands = [inputs+am+common+["-vn"]+codec]
+        expected_audio = "mp3" if ext=="mp3" else "aac"
+    else:
+        w,h = PRESETS[preset]["defaults"]["maxWidth"],PRESETS[preset]["defaults"]["maxHeight"]
+        if dh>dw:
+            w,h = h,w
+        w,h = advanced.get("maxWidth",w),advanced.get("maxHeight",h)
+        scale = min(1,w/dw,h/dh)
+        width,height = even(dw*scale),even(dh*scale)
+        fps = args["fps"]
+        output_fps = fps if "fps" in advanced else min(v["fps"], fps)
+        hdr = v["transfer"] in ("smpte2084","arib-std-b67")
+        interlaced = v["field"] in ("tt","bb","tb","bt")
+        checks = [(v["codec"]=="h264","视频编码需要转换"),
+                  (v["profile"] in ("High","Main","Baseline","Constrained Baseline"),"视频规格需要转换"),
+                  (0<v["level"]<=42 and v["pixel"]=="yuv420p","编码级别或像素格式需要转换"),
+                  (v["field"] in ("","unknown","progressive"),"需要检查或转换场序"),
+                  (not hdr and v["transfer"] in ("","unknown","bt709","smpte170m","bt470bg","iec61966-2-1","bt2020-10","gamma22","gamma28"),"需要转换或确认色彩"),
+                  (v["sar"]==1 and not v["rotation"] and (width,height)==(v["width"],v["height"]),"需要调整显示尺寸"),
+                  (0<v["fps"]<=fps and "fps" not in advanced,"需要调整帧率"),
+                  (not clip and "videoKbps" not in advanced,"已选择剪辑或自定码率")]
+        reason = [message for ok,message in checks if not ok]
+        vcopy = preset=="mp4_hd" and not reason
+        acopy = preset=="mp4_hd" and a and aac_ok(a) and not clip
+        if vcopy:
+            strategy = "极速封装" if acopy or not a else "仅转换音轨"
+            reason.append("画面符合高清预设" if strategy=="极速封装" else "画面可保留，声音需转换为 AAC")
+        if vcopy and (not a or acopy):
+            codec = ["-c","copy"]
+        else:
+            if interlaced:
+                vf.append("bwdif=mode=send_frame")
+            if hdr:
+                if not v.get("primaries") or not v.get("space") or "unknown" in (v["primaries"],v["space"]):
+                    raise MediaError("HDR")
+                vf.extend(["zscale=t=linear:npl=100","format=gbrpf32le","zscale=p=bt709","tonemap=tonemap=hable","zscale=t=bt709:m=bt709:r=tv"])
+            vf.extend([f"scale={width}:{height}:flags=lanczos","setsar=1","format=yuv420p"])
+            if "fps" in advanced or v["fps"]>fps:
+                vf.append(f"fps={fps}")
+            chat = preset=="mp4_chat"
+            codec = ["-c:v","copy"] if vcopy else ["-vf",",".join(vf),"-c:v","libx264","-preset","veryfast",
+                                                   "-profile:v","main" if chat else "high","-pix_fmt","yuv420p"]
+            if not vcopy:
+                if (max(width,height)<=(1280 if chat else 1920) and min(width,height)<=(720 if chat else 1080)
+                        and 0 < output_fps <= fps
+                        and args.get("videoKbps",0)<=(14000 if chat else 50000)):
+                    level = "3.1" if chat and output_fps <= 30 else "4.1" if output_fps <= 30 else "4.2"
+                    codec += ["-level:v", level]
+                if "videoKbps" in advanced:
+                    rate = args["videoKbps"]
+                    codec += ["-b:v",f"{rate}k","-maxrate",f"{rate}k","-bufsize",f"{2*rate}k"]
+                elif chat:
+                    codec += ["-b:v","1400k","-maxrate","1800k","-bufsize","3600k"]
+                else:
+                    codec += ["-crf","20","-maxrate","12M","-bufsize","24M"]
+                if hdr:
+                    codec += ["-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709"]
+            if a:
+                codec += ["-c:a","copy"] if acopy else aac_args(96 if chat else 160)
+        commands = [inputs+vm+am+common+codec+fast+["-f","mp4"]]
+        expected_video,expected_audio = "h264","aac" if a else None
+    output = root/(token+".part."+ext)
+    commands[-1].append(str(output))
+    return {"commands":commands,"output":str(output),"strategy":strategy,
+            "reason":"，".join(reason) or ("已选择剪辑" if clip else "按所选预设输出"),
+            "durationMs":duration,"startMs":start,"width":width,"height":height,
+            "videoCodec":expected_video,"audioCodec":expected_audio}
+
+
+def aac_args(rate):
+    return ["-c:a","aac","-profile:a","aac_low","-b:a",f"{rate}k","-ar","48000","-ac","2"]
+
+
+def execute(plan, ffprobe="ffprobe", control=None, progress=None):
+    control = control or Control()
+    output = Path(plan["output"])
+    output.parent.mkdir(parents=True,exist_ok=True)
+    for index,cmd in enumerate(plan["commands"]):
+        control.check()
+        parser = Progress(plan["durationMs"],index,len(plan["commands"]))
+        try:
+            process = subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                       creationflags=NO_WINDOW)
+        except OSError as exc:
+            raise MediaError("ENGINE", raw=redact_diagnostic(exc)) from exc
+        events = queue.Queue()
+        tail = bytearray()
+        def read_progress():
+            for line in process.stdout:
+                events.put(line.decode("utf-8","replace"))
+            events.put(None)
+        def read_errors():
+            while chunk := process.stderr.read(4096):
+                tail.extend(chunk)
+                del tail[:-8192]
+        threads = [threading.Thread(target=f,daemon=True) for f in (read_progress,read_errors)]
+        for thread in threads:
+            thread.start()
+        try:
+            while True:
+                control.check()
+                try:
+                    line = events.get(timeout=.15)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    break
+                data = parser.feed(line)
+                if progress and data:
+                    progress(data)
+            while process.poll() is None:
+                control.check()
+                control.event.wait(.05)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            for thread in threads:
+                thread.join()
+            process.stdout.close()
+            process.stderr.close()
+        if process.returncode:
+            error = tail.decode("utf-8", "replace").strip()
+            summary = redact_diagnostic(error, tail=True) or f"FFmpeg exit {process.returncode}"
+            raise MediaError(describe(Exception(error), "convert")["code"], raw=summary, raw_type="FFmpeg")
+        if not parser.ended:
+            summary = redact_diagnostic(tail.decode("utf-8", "replace"), tail=True)
+            raise MediaError("CONVERT", raw=summary or "FFmpeg 未报告处理完成", raw_type="FFmpeg")
+    control.check()
+    actual = probe(output,ffprobe)
+    for kind in ("video","audio"):
+        streams = actual[kind]
+        codec = plan[kind+"Codec"]
+        if len(streams)!=int(codec is not None) or codec and streams[0]["codec"]!=codec:
+            raise MediaError("DAMAGED")
+    if plan["width"] and (actual["video"][0]["width"],actual["video"][0]["height"])!=(plan["width"],plan["height"]):
+        raise MediaError("DAMAGED")
+    fps = actual["video"][0]["fps"] if actual["video"] else 0
+    tolerance = max(500,2000/fps if fps else 0)
+    if plan["durationMs"] and abs(actual["durationMs"]-plan["durationMs"])>tolerance:
+        raise MediaError("DAMAGED")
+    return {"path":str(output),"sizeBytes":output.stat().st_size,"sha256":digest(output),
+            "durationMs":actual["durationMs"],"strategy":plan["strategy"]}
+

@@ -1,0 +1,17 @@
+{
+  "version": "v1",
+  "files": [
+    "presets.v1.json",
+    "errors.zh-CN.json",
+    "job.v1.schema.json",
+    "events.v1.schema.json",
+    "lan-v1.openapi.json"
+  ],
+  "sha256": {
+    "presets.v1.json": "b899421e47c4aa3c1ad7ffdee7c43a9ce18ec1afce04a9f11babd40c35b1af2d",
+    "errors.zh-CN.json": "bdfec833a5b89fd31fb2bde01af6e2392eea942a8a3946be083a02953d69a7ea",
+    "job.v1.schema.json": "848a99849c93676a01911b8c0caf9e875c48e084474405e3062ed0e5a65d35be",
+    "events.v1.schema.json": "6d3eb3627580d0e365d2bea448b2e9112ebbd75e33dacfcc5ee5f10e70b70a6c",
+    "lan-v1.openapi.json": "da579403f728b2218bb2eb421e78414755cc1c9e4acc81a95db683e63592130a"
+  }
+}

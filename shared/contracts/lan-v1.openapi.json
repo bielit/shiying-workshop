@@ -1,0 +1,1150 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "拾影工坊局域网联动",
+    "version": "v1"
+  },
+  "servers": [
+    {
+      "url": "/api/v1"
+    }
+  ],
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "请求失败",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "retryable": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "retryable"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/pair": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "pattern": "^[0-9]{6}$"
+                  },
+                  "deviceName": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "deviceName"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "deviceId": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "token": {
+                      "type": "string"
+                    },
+                    "expiresAt": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "apiVersion": {
+                      "const": "v1"
+                    }
+                  },
+                  "required": [
+                    "deviceId",
+                    "token",
+                    "expiresAt",
+                    "apiVersion"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": []
+      }
+    },
+    "/jobs": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "urls": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^https?://"
+                    },
+                    "minItems": 1,
+                    "maxItems": 100
+                  },
+                  "presetId": {
+                    "enum": [
+                      "mp4_hd",
+                      "mp4_chat",
+                      "audio_mp3",
+                      "audio_m4a",
+                      "gif_clip",
+                      "source_copy"
+                    ]
+                  },
+                  "quality": {
+                    "type": "string"
+                  },
+                  "audio": {
+                    "type": "string"
+                  },
+                  "cover": {
+                    "type": "string"
+                  },
+                  "advanced": {
+                    "type": "object",
+                    "properties": {
+                      "maxWidth": {
+                        "type": "integer",
+                        "title": "最大宽度",
+                        "minimum": 2,
+                        "maximum": 3840
+                      },
+                      "maxHeight": {
+                        "type": "integer",
+                        "title": "最大高度",
+                        "minimum": 2,
+                        "maximum": 3840
+                      },
+                      "videoKbps": {
+                        "type": "integer",
+                        "title": "视频码率",
+                        "minimum": 100,
+                        "maximum": 50000
+                      },
+                      "fps": {
+                        "type": "integer",
+                        "title": "每秒帧数",
+                        "minimum": 1,
+                        "maximum": 60
+                      },
+                      "startMs": {
+                        "type": "integer",
+                        "title": "开始时间",
+                        "minimum": 0
+                      },
+                      "endMs": {
+                        "type": "integer",
+                        "title": "结束时间",
+                        "minimum": 1
+                      },
+                      "durationMs": {
+                        "type": "integer",
+                        "title": "片段时长",
+                        "minimum": 1
+                      },
+                      "gifWidth": {
+                        "type": "integer",
+                        "title": "动图宽度",
+                        "minimum": 64,
+                        "maximum": 960
+                      }
+                    },
+                    "required": [],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "urls",
+                  "presetId"
+                ],
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "presetId": {
+                          "const": "mp4_hd"
+                        }
+                      },
+                      "required": [
+                        "presetId"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "advanced": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "maxWidth": {
+                              "type": "integer",
+                              "title": "最大宽度",
+                              "minimum": 2,
+                              "maximum": 3840
+                            },
+                            "maxHeight": {
+                              "type": "integer",
+                              "title": "最大高度",
+                              "minimum": 2,
+                              "maximum": 3840
+                            },
+                            "videoKbps": {
+                              "type": "integer",
+                              "title": "视频码率",
+                              "minimum": 100,
+                              "maximum": 50000
+                            },
+                            "fps": {
+                              "type": "integer",
+                              "title": "每秒帧数",
+                              "minimum": 1,
+                              "maximum": 60
+                            },
+                            "startMs": {
+                              "type": "integer",
+                              "title": "开始时间",
+                              "minimum": 0
+                            },
+                            "endMs": {
+                              "type": "integer",
+                              "title": "结束时间",
+                              "minimum": 1
+                            },
+                            "durationMs": {
+                              "type": "integer",
+                              "title": "片段时长",
+                              "minimum": 1
+                            }
+                          },
+                          "not": {
+                            "required": [
+                              "endMs",
+                              "durationMs"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "presetId": {
+                          "const": "mp4_chat"
+                        }
+                      },
+                      "required": [
+                        "presetId"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "advanced": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "maxWidth": {
+                              "type": "integer",
+                              "title": "最大宽度",
+                              "minimum": 2,
+                              "maximum": 3840
+                            },
+                            "maxHeight": {
+                              "type": "integer",
+                              "title": "最大高度",
+                              "minimum": 2,
+                              "maximum": 3840
+                            },
+                            "videoKbps": {
+                              "type": "integer",
+                              "title": "视频码率",
+                              "minimum": 100,
+                              "maximum": 50000
+                            },
+                            "fps": {
+                              "type": "integer",
+                              "title": "每秒帧数",
+                              "minimum": 1,
+                              "maximum": 60
+                            },
+                            "startMs": {
+                              "type": "integer",
+                              "title": "开始时间",
+                              "minimum": 0
+                            },
+                            "endMs": {
+                              "type": "integer",
+                              "title": "结束时间",
+                              "minimum": 1
+                            },
+                            "durationMs": {
+                              "type": "integer",
+                              "title": "片段时长",
+                              "minimum": 1
+                            }
+                          },
+                          "not": {
+                            "required": [
+                              "endMs",
+                              "durationMs"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "presetId": {
+                          "const": "audio_mp3"
+                        }
+                      },
+                      "required": [
+                        "presetId"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "advanced": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "startMs": {
+                              "type": "integer",
+                              "title": "开始时间",
+                              "minimum": 0
+                            },
+                            "endMs": {
+                              "type": "integer",
+                              "title": "结束时间",
+                              "minimum": 1
+                            },
+                            "durationMs": {
+                              "type": "integer",
+                              "title": "片段时长",
+                              "minimum": 1
+                            }
+                          },
+                          "not": {
+                            "required": [
+                              "endMs",
+                              "durationMs"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "presetId": {
+                          "const": "audio_m4a"
+                        }
+                      },
+                      "required": [
+                        "presetId"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "advanced": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "startMs": {
+                              "type": "integer",
+                              "title": "开始时间",
+                              "minimum": 0
+                            },
+                            "endMs": {
+                              "type": "integer",
+                              "title": "结束时间",
+                              "minimum": 1
+                            },
+                            "durationMs": {
+                              "type": "integer",
+                              "title": "片段时长",
+                              "minimum": 1
+                            }
+                          },
+                          "not": {
+                            "required": [
+                              "endMs",
+                              "durationMs"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "presetId": {
+                          "const": "gif_clip"
+                        }
+                      },
+                      "required": [
+                        "presetId"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "advanced": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "gifWidth": {
+                              "type": "integer",
+                              "title": "动图宽度",
+                              "minimum": 64,
+                              "maximum": 960
+                            },
+                            "fps": {
+                              "type": "integer",
+                              "title": "每秒帧数",
+                              "minimum": 1,
+                              "maximum": 30
+                            },
+                            "startMs": {
+                              "type": "integer",
+                              "title": "开始时间",
+                              "minimum": 0
+                            },
+                            "endMs": {
+                              "type": "integer",
+                              "title": "结束时间",
+                              "minimum": 1
+                            },
+                            "durationMs": {
+                              "type": "integer",
+                              "title": "片段时长",
+                              "minimum": 100,
+                              "maximum": 30000
+                            }
+                          },
+                          "not": {
+                            "required": [
+                              "endMs",
+                              "durationMs"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "presetId": {
+                          "const": "source_copy"
+                        }
+                      },
+                      "required": [
+                        "presetId"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "advanced": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {},
+                          "not": {
+                            "required": [
+                              "endMs",
+                              "durationMs"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "batchId": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "sourceIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    },
+                    "state": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "batchId",
+                    "sourceIds",
+                    "state"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "description": "同设备同键同内容返回原批次，同键不同内容返回 409。"
+      },
+      "get": {
+        "parameters": [
+          {
+            "name": "batchId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "job.v1.schema.json"
+                      }
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/jobs/{jobId}": {
+      "parameters": [
+        {
+          "name": "jobId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "job.v1.schema.json"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/jobs/{jobId}/actions": {
+      "parameters": [
+        {
+          "name": "jobId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "pause",
+                      "resume",
+                      "cancel",
+                      "retry"
+                    ]
+                  }
+                },
+                "required": [
+                  "action"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "state": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/assets": {
+      "get": {
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 30
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "mime": {
+                            "type": "string"
+                          },
+                          "sizeBytes": {
+                            "type": "integer"
+                          },
+                          "durationMs": {
+                            "anyOf": [
+                              {
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "sha256": {
+                            "type": "string",
+                            "pattern": "^[a-f0-9]{64}$"
+                          },
+                          "createdAt": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "mime",
+                          "sizeBytes",
+                          "durationMs",
+                          "sha256",
+                          "createdAt"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "nextCursor": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "nextCursor"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/assets/{id}/content": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "head": {
+        "parameters": [
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已登记的成品文件",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "已登记的成品文件",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "416": {
+            "description": "请求的范围超出文件",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "get": {
+        "parameters": [
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已登记的成品文件",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "已登记的成品文件",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "416": {
+            "description": "请求的范围超出文件",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/events": {
+      "get": {
+        "parameters": [
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "每 15 秒心跳，job 事件带递增序号和本设备任务增量，游标过期发送 reset。",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    }
+  }
+}

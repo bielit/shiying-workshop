@@ -1,0 +1,263 @@
+{
+  "version": "v1",
+  "errors": {
+    "INVALID_URL": {
+      "number": "E101",
+      "message": "链接看起来不完整。",
+      "retryable": false,
+      "action": "复制完整的视频播放页链接"
+    },
+    "UNSUPPORTED": {
+      "number": "E102",
+      "message": "这个网站暂时无法解析。",
+      "retryable": false,
+      "action": "试试视频直链"
+    },
+    "NO_MEDIA": {
+      "number": "E103",
+      "message": "没有找到可下载的视频。",
+      "retryable": false,
+      "action": "复制原帖或视频播放页链接"
+    },
+    "UNAVAILABLE": {
+      "number": "E104",
+      "message": "这条作品无法打开。",
+      "retryable": false,
+      "action": "去原网站确认作品仍对你可见"
+    },
+    "LOGIN": {
+      "number": "E105",
+      "message": "这条作品需要登录才能观看。",
+      "retryable": false,
+      "action": "在原网站确认能播放，再导入登录信息"
+    },
+    "COOKIE_EXPIRED": {
+      "number": "E106",
+      "message": "登录信息已过期。",
+      "retryable": false,
+      "action": "重新导入有效的登录信息"
+    },
+    "COOKIE_FORMAT": {
+      "number": "E107",
+      "message": "登录信息文件的格式有误。",
+      "retryable": false,
+      "action": "重新导出标准 Cookie 文本"
+    },
+    "COOKIE_BROWSER": {
+      "number": "E108",
+      "message": "读取浏览器登录信息失败。",
+      "retryable": false,
+      "action": "改用本人导出的标准 Cookie 文本"
+    },
+    "PAYWALL": {
+      "number": "E109",
+      "message": "作品有付费访问限制。",
+      "retryable": false,
+      "action": "去原网站查看"
+    },
+    "DRM": {
+      "number": "E110",
+      "message": "视频受加密保护。",
+      "retryable": false,
+      "action": "选择其他未加密的作品"
+    },
+    "CHALLENGE": {
+      "number": "E111",
+      "message": "网站要求人工验证。",
+      "retryable": false,
+      "action": "在原网站查看"
+    },
+    "REGION": {
+      "number": "E112",
+      "message": "所在地区无法播放。",
+      "retryable": false,
+      "action": "选择其他作品"
+    },
+    "PROXY": {
+      "number": "E113",
+      "message": "代理地址或端口不可用。",
+      "retryable": false,
+      "action": "检查地址和端口，再测试连接"
+    },
+    "PROXY_AUTH": {
+      "number": "E114",
+      "message": "代理没有接受登录信息。",
+      "retryable": false,
+      "action": "检查代理用户名和密码"
+    },
+    "PAC": {
+      "number": "E115",
+      "message": "无法取得系统代理设置。",
+      "retryable": false,
+      "action": "检查系统代理或改用手动代理"
+    },
+    "NETWORK": {
+      "number": "E116",
+      "message": "网络连接失败或等待超时。",
+      "retryable": true,
+      "action": "检查网络后测试连接"
+    },
+    "TLS": {
+      "number": "E117",
+      "message": "无法确认网站的安全证书。",
+      "retryable": false,
+      "action": "检查系统时间和证书"
+    },
+    "FORBIDDEN": {
+      "number": "E118",
+      "message": "网站未允许本次下载。",
+      "retryable": false,
+      "action": "在原网站确认能播放"
+    },
+    "RATE_LIMIT": {
+      "number": "E119",
+      "message": "网站要求慢一点再试。",
+      "retryable": true,
+      "action": "稍后重试"
+    },
+    "SERVER": {
+      "number": "E120",
+      "message": "网站暂时没有正常响应。",
+      "retryable": true,
+      "action": "保留任务，稍后重试"
+    },
+    "FORMAT_CHANGED": {
+      "number": "E121",
+      "message": "这个版本已变更。",
+      "retryable": false,
+      "action": "请重新选择画质或音轨"
+    },
+    "NO_AUDIO": {
+      "number": "E122",
+      "message": "这段视频没有音轨。",
+      "retryable": false,
+      "action": "选择视频预设"
+    },
+    "SOURCE_CHANGED": {
+      "number": "E123",
+      "message": "来源已变化，这一轨需要重新下载。",
+      "retryable": false,
+      "action": "重新下载这一轨"
+    },
+    "LIVE": {
+      "number": "E124",
+      "message": "直播已移动，可从现在继续。",
+      "retryable": false,
+      "action": "确认新的录制区间"
+    },
+    "DISK_FULL": {
+      "number": "E125",
+      "message": "剩余空间不足。",
+      "retryable": false,
+      "action": "腾出空间后继续"
+    },
+    "PERMISSION": {
+      "number": "E126",
+      "message": "无法写入所选位置。",
+      "retryable": false,
+      "action": "改选可写目录"
+    },
+    "BUSY": {
+      "number": "E127",
+      "message": "文件正被占用。",
+      "retryable": true,
+      "action": "关闭占用文件的程序"
+    },
+    "MISSING_FILE": {
+      "number": "E128",
+      "message": "找不到源文件。",
+      "retryable": false,
+      "action": "重新选择源文件"
+    },
+    "ENGINE": {
+      "number": "E129",
+      "message": "缺少需要的本地工具。",
+      "retryable": false,
+      "action": "修复本地工具"
+    },
+    "EXTRACTOR": {
+      "number": "E130",
+      "message": "缺少网站解析工具。",
+      "retryable": false,
+      "action": "安装随应用提供的解析器"
+    },
+    "DAMAGED": {
+      "number": "E131",
+      "message": "媒体文件不完整或无法读取。",
+      "retryable": false,
+      "action": "重新选择源文件或重新下载"
+    },
+    "CONVERT": {
+      "number": "E132",
+      "message": "转换未能完成。",
+      "retryable": false,
+      "action": "查看失败阶段和错误号"
+    },
+    "FILE_GRANT": {
+      "number": "E133",
+      "message": "读取文件的授权已失效。",
+      "retryable": false,
+      "action": "重新选择文件"
+    },
+    "NOTIFICATION": {
+      "number": "E134",
+      "message": "应用还不能显示任务通知。",
+      "retryable": false,
+      "action": "打开通知设置"
+    },
+    "SERVICE_TIMEOUT": {
+      "number": "E135",
+      "message": "系统暂停了后台任务。",
+      "retryable": false,
+      "action": "回到应用继续"
+    },
+    "DESTINATION": {
+      "number": "E136",
+      "message": "这个网络地址不允许访问。",
+      "retryable": false,
+      "action": "使用公开的视频地址"
+    },
+    "PARAMETER": {
+      "number": "E137",
+      "message": "任务参数有误。",
+      "retryable": false,
+      "action": "检查设置后重试"
+    },
+    "VERSION": {
+      "number": "E138",
+      "message": "工具和数据版本不一致。",
+      "retryable": false,
+      "action": "请更新拾影工坊"
+    },
+    "PAUSED": {
+      "number": "E139",
+      "message": "任务已暂停。",
+      "retryable": false,
+      "action": "需要时继续"
+    },
+    "CANCELLED": {
+      "number": "E140",
+      "message": "任务已取消。",
+      "retryable": false,
+      "action": "需要时重新创建任务"
+    },
+    "HDR": {
+      "number": "E141",
+      "message": "无法可靠转换这段视频的颜色。",
+      "retryable": false,
+      "action": "选择原画无损封装"
+    },
+    "X_LOGIN_HINT": {
+      "number": "E143",
+      "message": "没有获取到这条 X 推文的视频。若原帖带有敏感/年龄限制或仅限登录可见，无需开通蓝 V，在设置里导入普通免费 X 账号的登录凭证即可；若原帖本来只有图片，则没有视频可下。",
+      "retryable": false,
+      "action": "去设置导入普通 X 账号登录凭证，或点开排查详情查看原因"
+    },
+    "CONTAINER": {
+      "number": "E142",
+      "message": "所选轨道不能放入这个容器。",
+      "retryable": false,
+      "action": "重新选择轨道或预设"
+    }
+  }
+}
