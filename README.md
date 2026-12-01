@@ -4,7 +4,8 @@
 
 **完全本地运行的 Windows & Android 双端网页视频抓取、格式转换与多线程直链下载工具**
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20arm64-2f6feb?style=flat-square)](#-双端能力一览)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20Android%20arm64-2f6feb?style=flat-square)](#-双端能力一览)
+[![Portable](https://img.shields.io/badge/Download-开箱即用绿色版%20%26%20APK-8250df?style=flat-square)](#-快速上手)
 [![Local First](https://img.shields.io/badge/Privacy-100%25%20本地运行-1a7f37?style=flat-square)](#-隐私承诺与合规说明)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 [![Version](https://img.shields.io/badge/Version-v0.1.0-6e7781?style=flat-square)](../../releases)
@@ -17,7 +18,7 @@
 
 > 刷到想珍藏的视频，不想忍受网页解析站的弹窗广告与画质压缩；下载大体积文件，不想因为一次断流就重头再来；电脑和手机之间传素材，不想绕一圈网盘。
 >
-> **拾影工坊**将网页视频解析、一键转格式、多线程直链高速下载与局域网双端互传整合为一套全中文、零广告的本地工具——**所有解析、转码与保存都在你的设备本地完成，不经过任何云端中转服务器。** 手机安装后即可独立离线运行，连接同一 Wi-Fi 时还可与电脑无缝联动。
+> **拾影工坊**将网页视频解析、一键转格式、多线程直链高速下载与局域网双端互传整合为一套全中文、零广告的本地工具——**所有解析、转码与保存都在你的设备本地完成，不经过任何云端中转服务器。** 电脑端提供解压即用的绿色便携包，手机端安装后即可独立离线运行，连接同一 Wi-Fi 时两端还能无缝联动。
 
 ---
 
@@ -60,13 +61,14 @@
 
 ## 📱 双端能力一览
 
-| 功能模块 | Windows 电脑端 | Android 手机端（独立版） |
+| 功能模块 | Windows 电脑端（绿色便携版） | Android 手机端（独立版） |
 | :--- | :---: | :---: |
-| 网页视频解析（含 X 多视频 / 动图 / 代理测速） | ✅ 原生桌面界面 | ✅ 内置引擎，脱离电脑独立运行 |
+| 获取方式 | 下载 ZIP 解压双击 `拾影工坊.exe` | 下载 APK 安装即可独立运行 |
+| 网页视频解析（含 X 多视频 / 动图 / 代理测速） | ✅ 原生桌面界面 | ✅ 内置引擎，脱离电脑可用 |
 | 6 套一键转格式预设 + 本地批量转码 | ✅ 支持多文件拖入 | ✅ 支持系统文件选取 |
 | 多线程直链高速下载 + 断点续传 + 重试 | ✅ 1–16 线程（默认 8） | ✅ 1–8 线程（默认 4） |
 | 按文件后缀自动分类路径 + 常用路径收藏夹 | ✅ 支持 | ✅ 支持（兼容系统目录授权） |
-| 外部链接接管 / 剪贴板快捷识别 | ✅ 粘贴即解析 | ✅ 系统分享 + 外部下载接管 + 剪贴板横幅 |
+| 外部链接接管 / 剪贴板快捷识别 | ✅ 粘贴即解析 | ✅ 系统分享 + 外部接管 + 剪贴板横幅 |
 | 历史解析回看（最近 20 条，自动刷新直链） | ✅ 支持 | ✅ 支持 |
 | 队列单条删除 + 一键清理已结束任务 | ✅ 不删成品 | ✅ 不删成品 |
 | 成品目录直达 + 自定义默认打开方式 | ✅ 支持 | ✅ 支持（含系统应用选择） |
@@ -77,32 +79,42 @@
 
 ## 🚀 快速上手
 
-### 方式一：Android 手机直接安装（推荐）
+普通用户无需安装任何开发环境，直接前往本仓库 **[Releases（版本发布页）](../../releases)** 下载对应成品即可开箱使用：
 
-1. 前往本仓库的 **[Releases（版本发布页）](../../releases)**。
-2. 下载最新的安卓安装包 **`ShiyingWorkshop-v0.1.0-arm64.apk`**（现代 64 位 `arm64-v8a` 精简正式签名版，约 77.9 MB）。
-3. 在安卓手机上直接安装即可使用，无需依赖电脑；后续同签名新版可直接覆盖升级，保留已有设置与本地数据。
+### 方式一：Windows 电脑直接运行（绿色免安装，推荐）
 
-### 方式二：Windows 电脑端部署与启动
+1. 前往 **[Releases（版本发布页）](../../releases)** 下载 **`拾影工坊-v0.1.0.zip`**（约 124 MB）。
+2. 将压缩包解压到任意文件夹，直接双击里面的 **`拾影工坊.exe`** 即可启动。
+3. 所有设置、任务记录与默认下载目录均保存在软件同级的 `data` 文件夹内，不写系统垃圾；不需要时直接删除整个解压文件夹即可彻底清理。
 
-> 电脑端采用目录内隔离运行环境设计，不会向系统全局写入杂乱依赖；卸载时直接删除整个项目文件夹即可彻底清理。
+### 方式二：Android 手机直接安装（独立运行，推荐）
 
-1. **获取源码**：克隆或下载本仓库到本地任意不含特殊符号的路径。
-2. **一键装配运行环境**（仅首次需要，需本机已安装 Python 3.12）：
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File ".\desktop\scripts\bootstrap.ps1"
-   ```
-   脚本会自动在 `desktop\runtime\` 下配置独立运行环境与转码工具。
-3. **启动软件**：
-   - 进入 `desktop` 文件夹，双击 **`打开拾影工坊.vbs`** 即可无命令行黑框启动；
-   - 若系统禁用了脚本运行，双击 **`备用启动.cmd`** 同样可以启动。
+1. 前往 **[Releases（版本发布页）](../../releases)** 下载 **`拾影工坊-v0.1.0.apk`**（约 77.9 MB，适用现代 64 位安卓手机）。
+2. 传到手机直接安装即可使用，无需连接电脑；后续同签名新版可直接覆盖升级，保留已有设置与本地数据。
 
-更多日常操作细节（如自有登录凭证导入、代理设置、局域网配对与排查日志使用），请查看根目录下的 **[使用指南.txt](使用指南.txt)**。
+更多日常操作细节（如自有登录凭证导入、代理设置、局域网配对与排查日志使用），请查看根目录（或电脑压缩包内）的 **[使用指南.txt](使用指南.txt)**。
 
-### 方式三：自行编译安卓安装包（开发者）
+---
 
-准备 **JDK 17** 与 **Android SDK** 后，在仓库根目录运行：
+<details>
+<summary><b>🛠️ 面向开发者：从源码运行与自行打包（点击展开）</b></summary>
 
+### 1. Windows 电脑端从源码运行
+需本机已安装 Python 3.12：
+```powershell
+# 首次运行自动在 desktop\runtime\ 下装配隔离环境与转码工具
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\desktop\scripts\bootstrap.ps1"
+```
+装配完成后双击 `desktop\打开拾影工坊.vbs`（或 `desktop\备用启动.cmd`）启动。
+
+### 2. 自行打包 Windows 绿色便携版 ZIP
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\desktop\scripts\package-win.ps1"
+```
+脚本会在 `desktop\.local\` 下使用独立临时环境打包并输出纯净压缩包，不污染源码与运行数据。
+
+### 3. 自行编译 Android 安装包
+准备 **JDK 17** 与 **Android SDK** 后运行：
 ```powershell
 # 默认构建现代 64 位精简正式包（arm64-v8a）
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\android\scripts\build.ps1"
@@ -110,8 +122,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\android\scripts\build.ps1
 # 如需兼容旧款 32 位或模拟器设备，可构建多架构通用包
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\android\scripts\build.ps1" -Abi universal
 ```
+首次本地构建会在 `android\.local\keys\` 自动生成仅留存本机的签名密钥（已排除在版本库之外），请妥善保管以便后续覆盖升级。
 
-> 首次本地构建会自动在 `android\.local\keys\` 生成仅留存本机的签名密钥（已被排除在版本库之外），请妥善保管以便后续覆盖升级。
+</details>
 
 ---
 
@@ -125,10 +138,10 @@ shiying-workshop/
 │   └── tests/             # 核心引擎自动化测试
 ├── desktop/               # Windows 原生中文桌面端
 │   ├── app/               # 界面主题、任务调度、成品库、局域网服务与本地加密存储
-│   ├── scripts/           # 隔离环境一键装配与离线校验脚本
+│   ├── scripts/           # 隔离环境装配、离线校验与绿色便携版一键打包脚本
 │   ├── tests/             # 桌面端自动化测试
-│   ├── 打开拾影工坊.vbs    # 无黑框推荐入口
-│   └── 备用启动.cmd        # 备用启动入口
+│   ├── 打开拾影工坊.vbs    # 源码模式无黑框入口
+│   └── 备用启动.cmd        # 源码模式备用启动入口
 ├── android/               # Android 独立端（Kotlin + Jetpack Compose）
 │   ├── app/               # 移动端源码、主题、下载接管、媒体发布与扫码配对
 │   └── scripts/           # 构建、验包与设备校验脚本

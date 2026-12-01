@@ -18,9 +18,12 @@ from .ipc import Channel, RULES, validate
 from .policy import parse_cookies
 from .presets import build, execute
 from .probe import probe
+from .runtime_paths import FROZEN, bundled
 from .transport import Transport
 
 BOOT = "00000000-0000-0000-0000-000000000000"
+FFMPEG = str(bundled("bin/ffmpeg.exe")) if FROZEN else "ffmpeg"
+FFPROBE = str(bundled("bin/ffprobe.exe")) if FROZEN else "ffprobe"
 
 
 def perform(p, job, attempt, chan, control):
@@ -34,7 +37,7 @@ def perform(p, job, attempt, chan, control):
         jar = parse_cookies(p["cookieText"],p.get("cookieSites",[])) if p.get("cookieText") else None
         net = Transport(**config,jar=jar,remote=p.get("remote",False),
                         resolver=lambda url:chan.resolve(job,attempt,url,control))
-        ffprobe = p.get("ffprobe","ffprobe")
+        ffprobe = p.get("ffprobe",FFPROBE)
         if op=="test_connection":
             stage = "connection"
             result = net.test_connection(p.get("url","https://x.com/"))
@@ -101,7 +104,7 @@ def perform(p, job, attempt, chan, control):
             stage = "convert"
             plan = build(p.get("presetId","mp4_hd"),source,info,root,p.get("advanced"),
                          audio_path=audio,audio_info=audio_info,audio_index=p.get("audioIndex"),
-                         binary=p.get("ffmpeg","ffmpeg"))
+                         binary=p.get("ffmpeg",FFMPEG))
             emit("checkpoint",{"stage":stage,"strategy":plan["strategy"],"reason":plan["reason"]})
             result = execute(plan,ffprobe,control,lambda d:emit("progress",d))
         control.check()

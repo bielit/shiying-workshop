@@ -5,13 +5,13 @@ from pathlib import Path
 from threading import RLock
 
 from shared.engine.download import FILE_GROUPS, file_extension
+from shared.engine.runtime_paths import APP_DIR, FROZEN, SOURCE_ROOT, bundled
 
-DESKTOP = Path(__file__).resolve().parents[1]
-ROOT = DESKTOP.parent
+DESKTOP = APP_DIR
+ROOT = APP_DIR if FROZEN else SOURCE_ROOT
 DATA = DESKTOP / "data"
-RUNTIME = DESKTOP / "runtime"
-FFMPEG = RUNTIME / "bin" / "ffmpeg.exe"
-FFPROBE = RUNTIME / "bin" / "ffprobe.exe"
+FFMPEG = bundled("bin/ffmpeg.exe" if FROZEN else "desktop/runtime/bin/ffmpeg.exe")
+FFPROBE = bundled("bin/ffprobe.exe" if FROZEN else "desktop/runtime/bin/ffprobe.exe")
 SETTINGS = DATA / "settings.json"
 DEFAULTS = {"destination": str(DATA / "downloads"), "proxyMode": "system",
             "proxyAddress": "", "lanHost": "", "lanPort": 8765, "themeMode": "system",

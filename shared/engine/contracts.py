@@ -1,8 +1,8 @@
 import json
 import hashlib
-from pathlib import Path
+from .runtime_paths import bundled
 
-ROOT = Path(__file__).resolve().parents[1] / "contracts"
+ROOT = bundled("shared/contracts")
 VERSION = "v1"
 
 

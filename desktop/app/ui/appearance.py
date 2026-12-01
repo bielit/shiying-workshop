@@ -1,7 +1,7 @@
-from pathlib import Path
-
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QColor, QPalette
+
+from shared.engine.runtime_paths import bundled
 
 from ..config import windows_dark_theme
 
@@ -56,7 +56,7 @@ def update_theme(app):
         palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#adbbaf" if dark else "#627583"))
     app.setPalette(palette)
     name = "theme_dark.qss" if dark else "theme.qss"
-    app.setStyleSheet(Path(__file__).with_name(name).read_text(encoding="utf-8"))
+    app.setStyleSheet(bundled(f"desktop/app/ui/{name}").read_text(encoding="utf-8"))
 
 
 def watch_system_theme(app):

@@ -1,8 +1,6 @@
-import subprocess
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QMainWindow, QMessageBox, QStackedWidget, QVBoxLayout, QWidget)
 
-from ..config import DESKTOP
 from ..repository import ACTIVE, READY
 from .common import button, label, message
 from .lan_view import LanView

@@ -9,7 +9,7 @@ from ctypes import wintypes as w
 from urllib.parse import urlsplit
 
 from shared.engine.transport import proxy_url
-from ..config import ROOT
+from ..config import FROZEN, ROOT
 
 
 def registry():
@@ -112,8 +112,9 @@ def system_route(url):
         return proxy_url(value)
     if cfg.get("AutoConfigURL") or cfg.get("AutoDetect"):
         executable = str(os.path.join(os.path.dirname(sys.executable), "python.exe"))
+        args = [sys.executable, "--resolve-proxy"] if FROZEN else [executable, "-m", "desktop.app.platform_win.proxy"]
         try:
-            run = subprocess.run([executable, "-m", "desktop.app.platform_win.proxy"],
+            run = subprocess.run(args,
                                  input=json.dumps([url, cfg.get("AutoConfigURL"), bool(cfg.get("AutoDetect"))]),
                                  text=True, capture_output=True, cwd=ROOT, timeout=4,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
@@ -127,5 +128,9 @@ def system_route(url):
     return None
 
 
-if __name__ == "__main__":
+def main():
     print(json.dumps(pac(*json.load(sys.stdin))))
+
+
+if __name__ == "__main__":
+    main()

@@ -16,7 +16,7 @@ from shared.engine.policy import parse_cookies
 from shared.engine.probe import probe
 from shared.engine.transport import Transport
 
-from .config import DATA, DESKTOP, FFMPEG, FFPROBE, ROOT
+from .config import DATA, DESKTOP, FFMPEG, FFPROBE, FROZEN, ROOT
 from .platform_win.job_object import JobObject
 from .platform_win.proxy import system_route
 from .repository import uid
@@ -31,8 +31,11 @@ def python_console():
 
 def worker_environment():
     env = os.environ.copy()
-    env.update(PYTHONUTF8="1", PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
-               PYTHONPATH=os.pathsep.join(map(str, (DESKTOP / "app" / "worker_hooks", ROOT))))
+    env.update(PYTHONUTF8="1", PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+    if FROZEN:
+        env.pop("PYTHONPATH", None)
+    else:
+        env["PYTHONPATH"] = os.pathsep.join(map(str, (DESKTOP / "app" / "worker_hooks", ROOT)))
     env["SHIYING_CONVERT_MUTEX"] = "Local\\Shiying-encode-" + hashlib.sha256(
         str(DESKTOP).casefold().encode()).hexdigest()[:24]
     return env
@@ -41,7 +44,13 @@ def worker_environment():
 class WorkerHost:
     def run(self, job, attempt, payload, on_event, command, force):
         local = payload["operation"] == "probe_local"
-        module = "desktop.app.worker_host" if local else "shared.engine.worker"
+        if FROZEN:
+            args = [sys.executable, "--worker"]
+            if local:
+                args.append("--local-probe")
+        else:
+            module = "desktop.app.worker_host" if local else "shared.engine.worker"
+            args = [python_console(), "-m", module]
         owner = JobObject() if os.name == "nt" else None
         events = queue.Queue(maxsize=256)
         proc = None
@@ -75,7 +84,7 @@ class WorkerHost:
 
         reader = None
         try:
-            proc = subprocess.Popen([python_console(), "-m", module], cwd=ROOT,
+            proc = subprocess.Popen(args, cwd=ROOT,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, env=worker_environment(),
                                     creationflags=NO_WINDOW)

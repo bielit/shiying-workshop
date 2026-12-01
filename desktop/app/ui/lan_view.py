@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QSpinBox, QVBoxLayout, QWidget
 
+from ..config import FROZEN
 from ..lan.server import private_networks
 from .common import button, card, label, message, page
 
@@ -161,7 +162,9 @@ class LanView(QWidget):
             self.refresh()
         except Exception:
             self.ctrl.pairing.reset()
-            message(self, "无法显示配对码", "请关闭手机连接后重新打开，或在设置中修复本机工具。")
+            hint = ("请关闭手机连接后重新打开。如果仍然失败，请重新解压便携包。" if FROZEN
+                    else "请关闭手机连接后重新打开，或在设置中修复本机工具。")
+            message(self, "无法显示配对码", hint)
 
     def refresh(self):
         running = self.ctrl.lan.running()

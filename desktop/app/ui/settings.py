@@ -1,6 +1,4 @@
-import logging
 import re
-import subprocess
 import threading
 from pathlib import Path
 
@@ -10,9 +8,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFil
 from shared.engine.policy import parse_cookies
 from shared.engine.extract import SilentLogger
 
-from ..config import DESKTOP, FFMPEG, FFPROBE, OPEN_MODES, THEME_MODES, relative_folder
+from ..config import FFMPEG, FFPROBE, FROZEN, OPEN_MODES, THEME_MODES, relative_folder
 from ..repository import uid
-from ..worker_host import NO_WINDOW
 from .appearance import apply_theme
 from .common import button, card, files, label, message, open_path, open_program, page, valid_open_program
 
@@ -117,14 +114,18 @@ class SettingsView(QWidget):
         tool_form.addWidget(label("本机工具", "sectionTitle"))
         status = label("正在检查……", "muted")
         tool_form.addWidget(status)
-        actions = QHBoxLayout()
-        actions.addWidget(button("修复本地工具", repair))
-        actions.addStretch()
-        tool_form.addLayout(actions)
+        if not FROZEN:
+            actions = QHBoxLayout()
+            actions.addWidget(button("修复本地工具", repair))
+            actions.addStretch()
+            tool_form.addLayout(actions)
         layout.addWidget(tools)
         layout.addStretch()
-        status.setText("媒体转换工具已就绪。" if FFMPEG.is_file() and FFPROBE.is_file()
-                       else "媒体转换工具不完整，请点修复。")
+        if FFMPEG.is_file() and FFPROBE.is_file():
+            status.setText("媒体转换工具已就绪。")
+        else:
+            status.setText("媒体转换工具不完整，请重新解压便携包。" if FROZEN
+                           else "媒体转换工具不完整，请点修复。")
 
     def open_settings(self):
         pane, body = card()

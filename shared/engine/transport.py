@@ -17,6 +17,16 @@ from urllib.request import Request, getproxies, proxy_bypass
 
 from .errors import MediaError, describe, diagnostic_host
 from .policy import addresses, parts
+from .runtime_paths import FROZEN
+
+
+def tls_context():
+    context = ssl.create_default_context()
+    if FROZEN:
+        import certifi
+
+        context.load_verify_locations(certifi.where())
+    return context
 
 
 def proxy_url(value):
@@ -196,7 +206,7 @@ class Transport:
         try:
             if proxy:
                 if proxy.scheme == "https":
-                    sock = ssl.create_default_context().wrap_socket(sock,server_hostname=proxy.hostname)
+                    sock = tls_context().wrap_socket(sock,server_hostname=proxy.hostname)
                 if proxy.scheme.startswith("socks"):
                     socks_connect(sock,proxy,target,port)
                 else:
@@ -223,7 +233,7 @@ class Transport:
                         sock = tls_bridge(sock)
                         sock.settimeout(timeout)
             if u.scheme == "https":
-                sock = ssl.create_default_context().wrap_socket(sock,server_hostname=u.hostname)
+                sock = tls_context().wrap_socket(sock,server_hostname=u.hostname)
             connection = http.client.HTTPConnection(u.hostname,port,timeout=timeout)
             connection.sock = sock
             return connection, False, auth
