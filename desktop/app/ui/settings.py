@@ -1,86 +1,159 @@
 import re
 import threading
+from copy import deepcopy
 from pathlib import Path
 
-from PySide6.QtCore import Signal
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
-                               QHBoxLayout, QLineEdit, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
-from shared.engine.policy import parse_cookies
+from PySide6.QtCore import Signal, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
+                               QHBoxLayout, QInputDialog, QLineEdit, QPushButton, QScrollArea, QSpinBox,
+                               QTabWidget, QVBoxLayout, QWidget)
+from shared.engine.errors import MediaError
 from shared.engine.extract import SilentLogger
+from shared.engine.policy import parse_cookies
 
-from ..config import FFMPEG, FFPROBE, FROZEN, OPEN_MODES, THEME_MODES, relative_folder
+from ..config import CLOSE_MODES, FROZEN, OPEN_MODES, THEME_MODES, media_tool, relative_folder
+from ..automation.rules import RANGES
 from ..repository import uid
 from .appearance import apply_theme
-from .common import button, card, files, label, message, open_path, open_program, page, valid_open_program
+from .common import (ComboBox, button, card, confirm, files, install_wheel_guard, label, message, open_path, open_program,
+                     page, style_property, valid_open_program)
+from .icons import IconLabel, bind
 
 MODES = {"system": "跟随系统代理", "manual": "手动填写代理地址", "direct": "直连"}
+ACCESS_MODES = {"loopback": "仅本机", "lan": "局域网", "public": "公网 HTTPS"}
+GUARD_LABELS = {
+    "maxSizeMb": "单件体积上限（MB）", "maxDurationSeconds": "原始时长上限（秒）",
+    "reuseSeconds": "复用窗口（秒，0 关闭）", "requestsPerMinute": "全局每分钟接单",
+    "keyPerMinute": "每钥匙每分钟接单", "callerPerMinute": "每来源每分钟接单",
+    "maxConcurrent": "自动化总并发", "callerConcurrent": "每来源并发",
+    "ttlMinutes": "临时区有效期（分钟）", "tempQuotaMb": "临时区总容量（MB）",
+}
+SECTIONS = ("常规与外观", "下载与路径", "网络与登录", "自动化与安全", "工具与版本")
+GENERAL, DOWNLOAD, NETWORK, AUTOMATION, TOOLS = range(len(SECTIONS))
+PREFERENCE_KEYS = {
+    GENERAL: ("themeMode", "closeMode", "openMode", "openApps"),
+    DOWNLOAD: ("destination", "downloadThreads", "downloadRetries", "autoSortBySuffix",
+               "savedPathId", "savedPaths", "suffixRules"),
+    NETWORK: ("proxyMode", "proxyAddress"),
+}
 
 
 class SettingsView(QWidget):
-    browser_result = Signal(bool)
+    browser_result = Signal(object)
 
     def __init__(self, controller, repair):
         super().__init__()
+        install_wheel_guard()
         self.ctrl = controller
-        self.repair = repair
+        self.editing = None
+        self.original, self.draft = {}, {}
+        self.cookie_action = None
+        self.cookie_rows = None
+        self.browser_busy = False
+        self.browser_discarded = False
+        self.listener_draft = None
+        self.key_draft = []
+        self.auto_original = None
+        self.original_selection = ()
         pane, layout = page("设置", "管理界面外观、保存位置、网络和本机工具。")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(pane)
-        outer.addWidget(scroll)
+        outer.addWidget(pane)
+        self.draft_notice = label("", "warning", True)
+        layout.addWidget(self.draft_notice)
+        self.tabs = QTabWidget()
+        self.tabs.setAccessibleName("设置分类")
+        self.tabs.tabBar().setExpanding(False)
+        layout.addWidget(self.tabs, 1)
+        self.sections = []
+        self.bars = {}
+        for index, title in enumerate(SECTIONS):
+            tab = QWidget()
+            section = QVBoxLayout(tab)
+            section.setContentsMargins(0, 8, 0, 0)
+            section.setSpacing(12)
+            banner = QFrame()
+            banner.setObjectName("editBanner")
+            tools = QHBoxLayout(banner)
+            tools.setContentsMargins(12, 6, 8, 6)
+            marker = IconLabel("lock", 16, "normal")
+            tools.addWidget(marker)
+            feedback = label("本机工具 · 只读" if index == TOOLS else "", "muted", True)
+            tools.addWidget(feedback, 1)
+            if index != TOOLS:
+                edit = button("编辑", lambda _, i=index: self.begin_edit(i), icon="edit")
+                save = button("确认更改", self.save_edit, "soft", icon="check")
+                undo = button("撤销", self.discard_edit, "undo", icon="undo")
+                for control in (edit, save, undo):
+                    tools.addWidget(control)
+                self.bars[index] = (feedback, edit, save, undo)
+            else:
+                banner.setMinimumHeight(46)
+            section.addWidget(banner)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            panel = QWidget()
+            body = QVBoxLayout(panel)
+            body.setContentsMargins(0, 0, 4, 0)
+            body.setSpacing(14)
+            scroll.setWidget(panel)
+            section.addWidget(scroll, 1)
+            self.sections.append((panel, body))
+            self.tabs.addTab(tab, title)
 
         appearance, options = card()
-        self.theme = QComboBox()
+        self.theme = ComboBox()
         self.theme.setAccessibleName("界面外观")
         for mode, caption in THEME_MODES.items():
             self.theme.addItem(caption, mode)
-        self.theme.setCurrentIndex(self.theme.findData(controller.settings.get("themeMode")))
         appearance_label = label("界面外观", "sectionTitle")
         appearance_label.setBuddy(self.theme)
         options.addWidget(appearance_label)
         options.addWidget(self.theme)
-        layout.addWidget(appearance)
-        self.theme.currentIndexChanged.connect(self.set_theme)
+        close_mode = self.close_mode = ComboBox()
+        close_mode.setAccessibleName("关闭窗口时")
+        for mode, caption in CLOSE_MODES.items():
+            close_mode.addItem(caption, mode)
+        options.addWidget(label("关闭窗口时"))
+        options.addWidget(close_mode)
+        self.sections[GENERAL][1].addWidget(appearance)
+        self.sections[GENERAL][1].addWidget(self.open_settings())
 
         folder, save = card()
         save.addWidget(label("默认保存目录", "sectionTitle"))
-        self.folder = label(controller.settings.get("destination"), "muted", True)
+        self.folder = label(controller.preferences.get("destination"), "muted", True)
         save.addWidget(self.folder)
         row = QHBoxLayout()
-        row.addWidget(button("选择目录", self.pick))
+        row.addWidget(self.edit_button("选择目录", self.pick))
         row.addWidget(button("打开目录", lambda: open_path(self, self.folder.text())))
         row.addStretch()
         save.addLayout(row)
-        layout.addWidget(folder)
-        layout.addWidget(self.open_settings())
-        layout.addWidget(self.download_settings())
+        self.sections[DOWNLOAD][1].addWidget(folder)
+        self.sections[DOWNLOAD][1].addWidget(self.download_settings())
 
         network, net = card()
         net.addWidget(label("网络代理", "sectionTitle"))
-        self.mode = QComboBox()
+        self.mode = ComboBox()
         self.mode.setAccessibleName("代理模式")
         for key, text in MODES.items():
             self.mode.addItem(text, key)
-        self.mode.setCurrentIndex(self.mode.findData(controller.settings.get("proxyMode")))
-        self.address = QLineEdit(controller.settings.get("proxyAddress"))
+        self.address = QLineEdit()
         self.address.setAccessibleName("手动代理地址")
         self.address.setPlaceholderText("例如 http://127.0.0.1:7890")
         self.address.setEchoMode(QLineEdit.EchoMode.Password)
         self.mode.currentIndexChanged.connect(self.proxy_state)
         net.addWidget(self.mode)
         net.addWidget(self.address)
-        self.proxy_state()
         row = QHBoxLayout()
-        row.addWidget(button("应用设置", self.save_proxy))
         self.test_button = button("测试连接（推特）", self.test, "soft")
+        self.test_button.setToolTip("使用已保存的代理设置测试连接")
         row.addWidget(self.test_button)
         row.addStretch()
         net.addLayout(row)
         self.result = label("", "muted", True)
         net.addWidget(self.result)
-        layout.addWidget(network)
+        self.sections[NETWORK][1].addWidget(network)
         controller.connection.connect(self.test_result)
 
         credentials, credentials_form = card()
@@ -89,48 +162,450 @@ class SettingsView(QWidget):
         self.cookie_status = label("", "muted", True)
         credentials_form.addWidget(self.cookie_status)
         row = QHBoxLayout()
-        row.addWidget(button("导入凭证文件", self.import_file))
+        self.import_button = self.edit_button("导入凭证文件", self.import_file)
+        row.addWidget(self.import_button)
         self.export_button = button("导出给手机用", self.export_file, "soft")
         row.addWidget(self.export_button)
-        self.clear_button = button("清空凭证", self.clear)
+        self.clear_button = self.edit_button("清空凭证", self.clear)
         row.addWidget(self.clear_button)
         row.addStretch()
         credentials_form.addLayout(row)
         row = QHBoxLayout()
-        self.browser = QComboBox()
+        self.browser = ComboBox()
         self.browser.setAccessibleName("用于导入凭证的浏览器")
         for display, key in (("微软浏览器", "edge"), ("谷歌浏览器", "chrome"), ("火狐浏览器", "firefox")):
             self.browser.addItem(display, key)
         row.addWidget(self.browser)
-        self.browser_button = button("从本机浏览器导入", self.import_browser)
+        self.browser_button = self.edit_button("从本机浏览器导入", self.import_browser)
         row.addWidget(self.browser_button)
         row.addStretch()
         credentials_form.addLayout(row)
-        layout.addWidget(credentials)
+        self.sections[NETWORK][1].addWidget(credentials)
         self.browser_result.connect(self.browser_finished)
-        self.refresh_cookies()
+
+        self.add_automation_sections(self.sections[AUTOMATION][1])
 
         tools, tool_form = card()
         tool_form.addWidget(label("本机工具", "sectionTitle"))
         status = label("正在检查……", "muted")
         tool_form.addWidget(status)
+        actions = QHBoxLayout()
+        actions.addWidget(button("查看组件详情", self.inspect_tools, "soft"))
         if not FROZEN:
-            actions = QHBoxLayout()
             actions.addWidget(button("修复本地工具", repair))
-            actions.addStretch()
-            tool_form.addLayout(actions)
-        layout.addWidget(tools)
-        layout.addStretch()
-        if FFMPEG.is_file() and FFPROBE.is_file():
+        actions.addStretch()
+        tool_form.addLayout(actions)
+        self.sections[TOOLS][1].addWidget(tools)
+        self.sections[TOOLS][1].addWidget(label("拾影工坊 · 版本 " + controller.snapshot["product"]["version"], "muted"))
+        if controller.snapshot["toolsReady"]:
             status.setText("媒体转换工具已就绪。")
         else:
             status.setText("媒体转换工具不完整，请重新解压便携包。" if FROZEN
                            else "媒体转换工具不完整，请点修复。")
+        for _, body in self.sections:
+            body.addStretch()
+        self.tabs.currentChanged.connect(self.tab_changed)
+        self.ctrl.changed.connect(self.reload_preferences)
+        self.reload_preferences()
+        self.refresh_cookies()
+        self.update_locks()
+
+    def inspect_tools(self):
+        lines = []
+        for name in ("ffmpeg", "ffprobe"):
+            path = media_tool(name)
+            available = "已找到" if path.is_file() else "未找到"
+            lines.append(f"{name} · {available}\n{path}")
+        message(self, "运行组件详情", "\n\n".join(lines))
+
+    @staticmethod
+    def edit_button(text, action):
+        control = button(text, action)
+        control.setProperty("requiresEdit", True)
+        return control
+
+    def tab_changed(self, index):
+        if index == AUTOMATION and self.auto_state is None and self.editing != AUTOMATION:
+            self.refresh_automation()
+        self.update_locks()
+
+    def update_locks(self):
+        for index, (feedback, edit, save, undo) in self.bars.items():
+            unlocked = self.editing == index
+            banner = feedback.parentWidget()
+            if banner.property("editing") != unlocked:
+                style_property(banner, "editing", unlocked)
+                bind(banner.findChild(IconLabel), "edit" if unlocked else "lock", size=16,
+                     tone="accent" if unlocked else "normal")
+            edit.setVisible(not unlocked)
+            edit.setEnabled(self.editing is None and (index != AUTOMATION or self.auto_state is not None))
+            save.setVisible(unlocked)
+            save.setEnabled(not self.browser_busy or index != NETWORK)
+            undo.setVisible(unlocked)
+            for control in self.sections[index][0].findChildren(QWidget):
+                if isinstance(control, (QComboBox, QSpinBox, QCheckBox)) or (
+                        isinstance(control, QLineEdit) and not isinstance(control.parentWidget(), QSpinBox)) or (
+                        isinstance(control, QPushButton) and control.property("requiresEdit")):
+                    control.setEnabled(unlocked)
+            if not feedback.text():
+                feedback.setText("正在编辑" if unlocked else "只读 · 已锁定")
+        self.proxy_state()
+        self.update_cookie_controls()
+        self.draft_notice.setVisible(self.editing is not None and self.tabs.currentIndex() != self.editing)
+        if self.editing is not None:
+            self.draft_notice.setText(f"「{SECTIONS[self.editing]}」有未保存的更改，返回该页签可确认或撤销。")
+
+    def saved_values(self, index):
+        return {key: deepcopy(self.ctrl.preferences.get(key)) for key in PREFERENCE_KEYS.get(index, ())}
+
+    def reload_preferences(self):
+        for index in PREFERENCE_KEYS:
+            if self.editing != index:
+                self.load_values(index, self.saved_values(index))
+
+    def load_values(self, index, values):
+        if index == GENERAL:
+            for control, key in ((self.theme, "themeMode"), (self.close_mode, "closeMode"),
+                                 (self.open_mode, "openMode")):
+                control.setCurrentIndex(control.findData(values[key]))
+            self.reload_open_settings(values["openApps"])
+        elif index == DOWNLOAD:
+            self.folder.setText(values["destination"])
+            for key, control in self.download_spins.items():
+                control.setValue(values[key])
+            self.automatic.setChecked(values["autoSortBySuffix"])
+            self.reload_download_settings(values)
+        elif index == NETWORK:
+            self.mode.setCurrentIndex(self.mode.findData(values["proxyMode"]))
+            self.address.setText(values["proxyAddress"])
+
+    def begin_edit(self, index):
+        if self.editing is not None or (index == AUTOMATION and self.auto_state is None):
+            return
+        self.original = self.saved_values(index)
+        self.draft = deepcopy(self.original)
+        self.editing = index
+        if index == AUTOMATION:
+            self.auto_original = deepcopy(self.auto_state)
+            self.original_selection = (self.auto_keys.currentData(),)
+        elif index == DOWNLOAD:
+            self.original_selection = (self.paths.currentData(), self.rules.currentData())
+        if self.draft:
+            self.load_values(index, self.draft)
+        self.bars[index][0].setText("正在编辑")
+        self.update_locks()
+
+    def finish_edit(self, feedback):
+        index, self.editing = self.editing, None
+        self.original.clear()
+        self.draft.clear()
+        self.cookie_action = None
+        self.listener_draft = None
+        self.key_draft.clear()
+        self.auto_original = None
+        self.original_selection = ()
+        self.bars[index][0].setText(feedback)
+        self.update_locks()
+
+    def discard_edit(self):
+        index = self.editing
+        if index is None:
+            return
+        if self.original:
+            self.load_values(index, self.original)
+        if index == DOWNLOAD:
+            for control, value in zip((self.paths, self.rules), self.original_selection):
+                control.setCurrentIndex(max(0, control.findData(value)))
+        if index == NETWORK:
+            self.browser_discarded = self.browser_busy
+            self.cookie_action = None
+            self.render_cookies()
+        elif index == AUTOMATION:
+            self.listener_draft = None
+            self.key_draft.clear()
+            self.render_automation(self.auto_original)
+            self.auto_keys.setCurrentIndex(max(0, self.auto_keys.findData(self.original_selection[0])))
+        self.finish_edit("已撤销 · 只读")
+
+    def save_edit(self):
+        index = self.editing
+        if index is None or (index == NETWORK and self.browser_busy):
+            return
+        try:
+            if index == GENERAL:
+                self.draft.update(themeMode=self.theme.currentData(), closeMode=self.close_mode.currentData(),
+                                  openMode=self.open_mode.currentData())
+                for key, path in self.draft["openApps"].items():
+                    if path != self.original["openApps"][key] and path and not valid_open_program(path):
+                        raise ValueError("指定程序已无法访问，请重新选择 Windows 程序。")
+                self.save_preferences()
+                apply_theme(QApplication.instance(), self.draft["themeMode"])
+            elif index == DOWNLOAD:
+                self.draft.update({key: field.value() for key, field in self.download_spins.items()})
+                self.draft.update(autoSortBySuffix=self.automatic.isChecked(), savedPathId=self.default_path.currentData())
+                self.save_preferences()
+            elif index == NETWORK:
+                self.save_network()
+            elif index == AUTOMATION:
+                self.save_automation()
+        except (OSError, ValueError) as exc:
+            self.bars[index][0].setText("更改未全部保存。 " + (str(exc) or "请检查当前页签中的设置。"))
+            return
+        self.finish_edit("更改已保存 · 只读")
+
+    def save_preferences(self):
+        changes = {key: value for key, value in self.draft.items() if value != self.original[key]}
+        if changes:
+            self.ctrl.preferences.update(**changes)
+
+    def add_automation_sections(self, layout):
+        pane, body = card()
+        body.addWidget(label("自动化引擎与护栏", "sectionTitle"))
+        self.auto_status = label("正在读取引擎设置……", "muted", True)
+        body.addWidget(self.auto_status)
+        listener = QHBoxLayout()
+        listener.addWidget(self.edit_button("配置监听", self.edit_auto_listener))
+        self.web_admin = button("打开 Web 管理台", self.open_web_admin)
+        listener.addWidget(self.web_admin)
+        listener.addStretch()
+        body.addLayout(listener)
+        form = QFormLayout()
+        self.auto_guard = {}
+        for key, (default, minimum, maximum) in RANGES.items():
+            field = QSpinBox()
+            field.setRange(minimum, maximum)
+            field.setValue(default)
+            form.addRow(GUARD_LABELS[key], field)
+            self.auto_guard[key] = field
+        self.auto_accepting = QCheckBox("接收新订单")
+        form.addRow("接单状态", self.auto_accepting)
+        body.addLayout(form)
+        row = QHBoxLayout()
+        row.addWidget(button("刷新配置", self.refresh_automation))
+        row.addStretch()
+        body.addLayout(row)
+        layout.addWidget(pane)
+
+        keys, body = card()
+        body.addWidget(label("大小双钥匙管理", "sectionTitle"))
+        self.auto_credentials = label("", "muted", True)
+        body.addWidget(self.auto_credentials)
+        administrator = QHBoxLayout()
+        administrator.addWidget(self.edit_button("设置管理员口令", self.set_auto_password))
+        administrator.addWidget(self.edit_button("签发或换发大钥匙", self.rotate_auto_admin))
+        administrator.addStretch()
+        body.addLayout(administrator)
+        self.auto_keys = ComboBox()
+        self.auto_keys.setAccessibleName("机器人小钥匙")
+        body.addWidget(self.auto_keys)
+        small = QHBoxLayout()
+        small.addWidget(self.edit_button("签发小钥匙", self.issue_auto_key))
+        small.addWidget(self.edit_button("换发", lambda: self.change_auto_key(True)))
+        small.addWidget(self.edit_button("吊销", lambda: self.change_auto_key(False)))
+        small.addStretch()
+        body.addLayout(small)
+        self.auto_pending = label("", "muted", True)
+        body.addWidget(self.auto_pending)
+        layout.addWidget(keys)
+        self.auto_state = None
+        self.web_admin.setEnabled(False)
+
+    def refresh_automation(self):
+        try:
+            state = self.ctrl.command("auto_desktop_state")
+        except (OSError, ValueError):
+            self.auto_status.setText("无法读取引擎设置，请刷新重试。")
+            self.web_admin.setEnabled(False)
+            return
+        self.auto_state = state
+        self.render_automation(state, load_guard=self.editing != AUTOMATION)
+        self.update_locks()
+
+    def render_automation(self, state, *, load_guard=True):
+        guard = state["guardrails"]
+        listener = state["listener"]
+        address = listener["baseUrl"] if listener["running"] else "监听未启动"
+        self.auto_status.setText(f"{ACCESS_MODES[listener['mode']]} · {address} · 配置修订 {guard['settingsRevision']}")
+        self.web_admin.setEnabled(listener["running"])
+        if load_guard:
+            for key, control in self.auto_guard.items():
+                control.setValue(guard[key])
+            self.auto_accepting.setChecked(guard["accepting"])
+        credentials = state["credentials"]
+        password = "管理员口令已设置" if credentials["passwordSet"] else "管理员口令未设置"
+        mask = credentials["adminKey"]
+        self.auto_credentials.setText(password + (" · 大钥匙 " + mask["mask"] if mask else " · 大钥匙未签发"))
+        selected = self.auto_keys.currentData()
+        self.auto_keys.clear()
+        for key in state["keys"]:
+            status = "已吊销" if key["revoked"] else "有效"
+            date = (key["revokedAt"] or key["createdAt"])[:10]
+            self.auto_keys.addItem(f"{key['note']} · {key['mask']} · {date} · {status}", key["id"])
+        if self.auto_keys.findData(selected) >= 0:
+            self.auto_keys.setCurrentIndex(self.auto_keys.findData(selected))
+        self.render_auto_pending()
+
+    def render_auto_pending(self):
+        pending = []
+        if self.listener_draft is not None:
+            pending.append("监听设置待确认")
+        if self.key_draft:
+            pending.append(f"{len(self.key_draft)} 项凭据操作待确认")
+        self.auto_pending.setText(" · ".join(pending))
+
+    def save_automation(self):
+        guard = self.auto_original["guardrails"]
+        values = {key: field.value() for key, field in self.auto_guard.items()}
+        values["accepting"] = self.auto_accepting.isChecked()
+        changes = {key: value for key, value in values.items() if value != guard[key]}
+        if changes:
+            self.auto_original["guardrails"] = self.ctrl.command(
+                "auto_settings_update", changes, self.auto_state["guardrails"]["settingsRevision"])
+            self.auto_state["guardrails"] = self.auto_original["guardrails"]
+        while self.key_draft:
+            name, args = self.key_draft[0]
+            result = self.ctrl.command(name, *args)
+            self.key_draft.pop(0)
+            self.refresh_automation()
+            self.auto_original = deepcopy(self.auto_state)
+            if token := result.get("token"):
+                self.show_auto_token(token)
+        if self.listener_draft is not None:
+            self.ctrl.command("auto_http_configure", self.listener_draft)
+            self.listener_draft = None
+            self.render_auto_pending()
+        self.refresh_automation()
+
+    def open_web_admin(self):
+        if self.auto_state and (base := self.auto_state["listener"]["baseUrl"]):
+            QDesktopServices.openUrl(QUrl(base + "/admin"))
+
+    def edit_auto_listener(self):
+        if not self.auto_state:
+            return
+        current = self.auto_state["listener"]
+        saved = current.get("configured")
+        if saved is None:
+            self.bars[AUTOMATION][0].setText("无法读取监听设置，请刷新后重试。")
+            return
+        draft = self.listener_draft or {}
+        saved = saved | draft
+        try:
+            networks = self.ctrl.command("lan_networks")
+        except OSError:
+            networks = []
+        dialog = QDialog(self)
+        dialog.setWindowTitle("自动化与 Web 管理台监听")
+        body = QVBoxLayout(dialog)
+        form = QFormLayout()
+        body.addLayout(form)
+        enabled = QCheckBox("启动自动化 HTTP 监听")
+        enabled.setChecked(saved["enabled"] if draft else current["running"] or saved["enabled"])
+        form.addRow(enabled)
+        mode = ComboBox()
+        for value, title in ACCESS_MODES.items():
+            mode.addItem(title, value)
+        mode.setCurrentIndex(mode.findData(saved["mode"]))
+        form.addRow("访问档位", mode)
+        address = ComboBox()
+        address.addItem("请选择本机私网地址", "")
+        for item in networks:
+            address.addItem(item["address"], item["address"])
+        address.setCurrentIndex(max(0, address.findData(saved["address"])))
+        form.addRow("局域网 IPv4", address)
+        port = QSpinBox()
+        port.setRange(1024, 65535)
+        port.setValue(saved["port"])
+        form.addRow("监听端口", port)
+        base = QLineEdit(saved["baseUrl"])
+        form.addRow("公网 HTTPS 基址", base)
+        cert, key = QLineEdit(saved.get("sslCertFile", "")), QLineEdit(saved.get("sslKeyFile", ""))
+        if saved["tlsConfigured"]:
+            cert.setPlaceholderText("已配置，留空保留")
+            key.setPlaceholderText("已配置，留空保留")
+        form.addRow("TLS 证书绝对路径", cert)
+        form.addRow("TLS 私钥绝对路径", key)
+        drop_tls = QCheckBox("清除已配置的 TLS 路径")
+        drop_tls.setChecked("sslCertFile" in draft and not draft["sslCertFile"] and not draft["sslKeyFile"])
+        form.addRow(drop_tls)
+        status = label("", "muted", True)
+        body.addWidget(status)
+        row = QHBoxLayout()
+
+        def save():
+            changes = {"enabled": enabled.isChecked(), "mode": mode.currentData(), "port": port.value(),
+                       "address": address.currentData(), "baseUrl": base.text().strip()}
+            if drop_tls.isChecked() or cert.text() or key.text():
+                changes["sslCertFile"] = "" if drop_tls.isChecked() else cert.text().strip()
+                changes["sslKeyFile"] = "" if drop_tls.isChecked() else key.text().strip()
+            if changes["mode"] == "lan" and not changes["address"]:
+                status.setText("请选择局域网 IPv4 地址。")
+                return
+            self.listener_draft = changes
+            self.render_auto_pending()
+            dialog.accept()
+
+        row.addWidget(button("取消", dialog.reject))
+        row.addWidget(button("确定", save, "primary"))
+        body.addLayout(row)
+        dialog.exec()
+
+    def show_auto_token(self, token):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("保存新钥匙")
+        dialog.resize(565, 140)
+        body = QVBoxLayout(dialog)
+        body.addWidget(label("明文仅在这里显示一次。请立即妥善保存。", "muted", True))
+        field = QLineEdit(token)
+        field.setReadOnly(True)
+        field.setAccessibleName("新钥匙")
+        body.addWidget(field)
+        row = QHBoxLayout()
+        row.addWidget(button("复制钥匙", lambda: QApplication.clipboard().setText(field.text()), icon="copy"))
+        row.addWidget(button("完成", dialog.accept, "primary"))
+        body.addLayout(row)
+        field.setFocus()
+        field.selectAll()
+        dialog.exec()
+
+    def change_auto_credentials(self, name, *args):
+        self.key_draft.append((name, args))
+        self.render_auto_pending()
+
+    def set_auto_password(self):
+        value, ok = QInputDialog.getText(self, "管理员口令", "请输入至少 16 个字符的新口令",
+                                         QLineEdit.EchoMode.Password)
+        if not ok:
+            return
+        repeated, ok = QInputDialog.getText(self, "管理员口令", "再次输入新口令", QLineEdit.EchoMode.Password)
+        if ok and len(value) < 16:
+            message(self, "口令太短", "请输入至少 16 个字符的新口令。")
+        elif ok and value != repeated:
+            message(self, "口令未更新", "两次输入的口令不同。")
+        elif ok:
+            self.change_auto_credentials("auto_admin_rotate", value, False)
+
+    def rotate_auto_admin(self):
+        if confirm(self, "签发管理员大钥匙", "换发会使旧大钥匙和已有管理会话失效。", "签发新钥匙"):
+            self.change_auto_credentials("auto_admin_rotate", None, True)
+
+    def issue_auto_key(self):
+        note, ok = QInputDialog.getText(self, "签发机器人小钥匙", "输入钥匙备注")
+        if ok:
+            self.change_auto_credentials("auto_key_issue", note)
+
+    def change_auto_key(self, rotate):
+        selected = self.auto_keys.currentData()
+        if selected is None:
+            return
+        action = "换发" if rotate else "吊销"
+        if confirm(self, action + "机器人小钥匙", "现有钥匙及其下载链接会立即失效。", action):
+            self.change_auto_credentials("auto_key_change", selected, rotate)
 
     def open_settings(self):
         pane, body = card()
         body.addWidget(label("默认打开方式", "sectionTitle"))
-        self.open_mode = QComboBox()
+        self.open_mode = ComboBox()
         self.open_mode.setAccessibleName("默认打开策略")
         for mode, caption in OPEN_MODES.items():
             self.open_mode.addItem(caption, mode)
@@ -140,8 +615,8 @@ class SettingsView(QWidget):
             row = QHBoxLayout()
             row.addWidget(label(caption))
             current = label("", "muted", True)
-            clear = button("清除恢复默认", lambda _, k=key: self.save_open_program(k, ""))
-            choose = button("选择程序", lambda _, k=key: self.choose_open_program(k))
+            clear = self.edit_button("清除恢复默认", lambda _, k=key: self.stage_open_program(k, ""))
+            choose = self.edit_button("选择程序", lambda _, k=key: self.choose_open_program(k))
             choose.setAccessibleName("选择" + caption)
             clear.setAccessibleName("清除" + caption)
             row.addWidget(current, 1)
@@ -149,60 +624,43 @@ class SettingsView(QWidget):
             row.addWidget(clear)
             body.addLayout(row)
             self.open_programs[key] = (current, clear)
-        self.reload_open_settings()
-        self.ctrl.changed.connect(self.reload_open_settings)
-        self.open_mode.currentIndexChanged.connect(lambda: self.save_open_settings(openMode=self.open_mode.currentData()))
         return pane
 
-    def reload_open_settings(self):
-        settings = self.ctrl.settings
-        self.open_mode.blockSignals(True)
-        self.open_mode.setCurrentIndex(self.open_mode.findData(settings.get("openMode")))
-        self.open_mode.blockSignals(False)
-        for key, (current, clear) in self.open_programs.items():
-            path = settings.get("openApps")[key]
+    def reload_open_settings(self, apps):
+        for key, (current, _) in self.open_programs.items():
+            path = apps[key]
             current.setText(Path(path).name if path else "跟随系统默认")
             current.setToolTip(path)
-            clear.setEnabled(bool(path))
 
-    def save_open_settings(self, **changes):
-        try:
-            self.ctrl.settings.update(**changes)
-        except OSError:
-            message(self, "无法保存默认打开方式", "请检查本机设置文件是否可写。")
-        self.reload_open_settings()
-
-    def save_open_program(self, category, path):
-        self.save_open_settings(openApps=self.ctrl.settings.get("openApps") | {category: path})
+    def stage_open_program(self, category, path):
+        self.draft["openApps"][category] = path
+        self.reload_open_settings(self.draft["openApps"])
 
     def choose_open_program(self, category):
         path = open_program(self)
         if path:
             if valid_open_program(path):
-                self.save_open_program(category, path)
+                self.stage_open_program(category, path)
             else:
                 message(self, "无法使用该程序", "请选择仍可访问的 Windows 程序 (.exe)。")
 
     def download_settings(self):
-        settings = self.ctrl.settings
         pane, body = card()
         body.addWidget(label("多线程下载与路径管理", "sectionTitle"))
         form = QFormLayout()
+        self.download_spins = {}
         for key, caption, low, high in (("downloadThreads", "默认线程数", 1, 16),
                                         ("downloadRetries", "每片重试次数", 0, 10)):
             spin = QSpinBox()
             spin.setRange(low, high)
-            spin.setValue(settings.get(key))
-            spin.valueChanged.connect(lambda value, k=key: self.save_download_settings(**{k: value}))
+            self.download_spins[key] = spin
             form.addRow(caption, spin)
         body.addLayout(form)
-        automatic = QCheckBox("按后缀自动分文件夹")
-        automatic.setChecked(settings.get("autoSortBySuffix"))
-        automatic.toggled.connect(lambda checked: self.save_download_settings(autoSortBySuffix=checked))
-        body.addWidget(automatic)
-        self.default_path = QComboBox()
-        self.paths = QComboBox()
-        self.rules = QComboBox()
+        self.automatic = QCheckBox("按后缀自动分文件夹")
+        body.addWidget(self.automatic)
+        self.default_path = ComboBox()
+        self.paths = ComboBox()
+        self.rules = ComboBox()
         self.path_details = label("", "muted", True)
         self.rule_details = label("", "muted", True)
         form = QFormLayout()
@@ -217,29 +675,21 @@ class SettingsView(QWidget):
             body.addWidget(choices)
             body.addWidget(detail)
             row = QHBoxLayout()
-            row.addWidget(button("新增", lambda _, k=key: self.edit_download_row(k)))
-            row.addWidget(button("编辑", lambda _, k=key: self.edit_download_row(k, current=True)))
-            row.addWidget(button("删除", lambda _, k=key: self.delete_download_row(k)))
+            row.addWidget(self.edit_button("新增", lambda _, k=key: self.edit_download_row(k)))
+            row.addWidget(self.edit_button("编辑", lambda _, k=key: self.edit_download_row(k, current=True)))
+            row.addWidget(self.edit_button("删除", lambda _, k=key: self.delete_download_row(k)))
             row.addStretch()
             body.addLayout(row)
         self.paths.currentIndexChanged.connect(self.download_details)
         self.rules.currentIndexChanged.connect(self.download_details)
-        self.reload_download_settings()
-        self.default_path.currentIndexChanged.connect(
-            lambda: self.save_download_settings(savedPathId=self.default_path.currentData()))
+        self.default_path.currentIndexChanged.connect(self.set_default_path)
         return pane
 
-    def save_download_settings(self, **changes):
-        try:
-            self.ctrl.settings.update(**changes)
-        except OSError:
-            message(self, "无法保存设置", "请检查项目文件夹的写入权限。")
-            return False
-        self.ctrl.changed.emit()
-        return True
+    def set_default_path(self):
+        if self.editing == DOWNLOAD:
+            self.draft["savedPathId"] = self.default_path.currentData()
 
-    def reload_download_settings(self):
-        settings = self.ctrl.settings
+    def reload_download_settings(self, settings):
         for combo, key in ((self.default_path, "savedPaths"), (self.paths, "savedPaths"),
                            (self.rules, "suffixRules")):
             previous = settings.get("savedPathId") if combo is self.default_path else combo.currentData()
@@ -251,10 +701,13 @@ class SettingsView(QWidget):
                 combo.addItem(row["name"], row["id"])
             combo.setCurrentIndex(max(0, combo.findData(previous)))
             combo.blockSignals(False)
-        self.download_details()
+        self.render_download_details(settings)
 
     def download_details(self, *_):
-        settings = self.ctrl.settings
+        settings = self.draft if self.editing == DOWNLOAD else self.saved_values(DOWNLOAD)
+        self.render_download_details(settings)
+
+    def render_download_details(self, settings):
         paths = {p["id"]: p for p in settings.get("savedPaths")}
         path = paths.get(self.paths.currentData())
         self.path_details.setText(path["path"] if path else "还没有收藏目录。")
@@ -269,7 +722,7 @@ class SettingsView(QWidget):
             self.rule_details.setText("尚未配置后缀规则。")
 
     def edit_download_row(self, key, current=False):
-        settings = self.ctrl.settings
+        settings = self.draft
         favorite = key == "savedPaths"
         entries = settings.get(key)
         combo = self.paths if favorite else self.rules
@@ -290,7 +743,7 @@ class SettingsView(QWidget):
             extensions = QLineEdit(", ".join(old["extensions"]) if old else "")
             extensions.setPlaceholderText("例如 zip, 7z，或 * 匹配其他")
             form.addRow("文件后缀", extensions)
-            base = QComboBox()
+            base = ComboBox()
             base.addItem("默认文件下载路径", "")
             for path in paths:
                 base.addItem(path["name"], path["id"])
@@ -348,14 +801,14 @@ class SettingsView(QWidget):
                 error.setText(str(exc))
                 return
             updated = [value if r["id"] == row_id else r for r in entries] if old else [*entries, value]
-            if self.save_download_settings(**{key: updated}):
-                self.reload_download_settings()
-                combo.setCurrentIndex(combo.findData(row_id))
-                dialog.accept()
+            self.draft[key] = updated
+            self.reload_download_settings(self.draft)
+            combo.setCurrentIndex(combo.findData(row_id))
+            dialog.accept()
 
         row.addStretch()
         row.addWidget(button("取消", dialog.reject))
-        row.addWidget(button("保存", submit, "primary"))
+        row.addWidget(button("确定", submit, "primary"))
         dialog.exec()
 
     @staticmethod
@@ -365,7 +818,7 @@ class SettingsView(QWidget):
             target.setText(selected[0])
 
     def delete_download_row(self, key):
-        settings = self.ctrl.settings
+        settings = self.draft
         favorite = key == "savedPaths"
         selected = (self.paths if favorite else self.rules).currentData()
         entries = settings.get(key)
@@ -378,46 +831,37 @@ class SettingsView(QWidget):
                                       for r in settings.get("suffixRules")]
             if settings.get("savedPathId") == selected:
                 changes["savedPathId"] = None
-        if self.save_download_settings(**changes):
-            self.reload_download_settings()
-
-    def set_theme(self):
-        mode = self.theme.currentData()
-        try:
-            self.ctrl.settings.update(themeMode=mode)
-        except OSError:
-            self.theme.blockSignals(True)
-            self.theme.setCurrentIndex(self.theme.findData(self.ctrl.settings.get("themeMode")))
-            self.theme.blockSignals(False)
-            message(self, "外观设置保存失败", "请检查设置文件是否可写。")
-            return
-        apply_theme(QApplication.instance(), mode)
+        self.draft.update(changes)
+        self.reload_download_settings(self.draft)
 
     def pick(self):
         result = files(self, "选择作品保存目录", "", directory=True)
         if result:
-            try:
-                self.ctrl.settings.update(destination=result[0])
-                self.folder.setText(result[0])
-            except OSError:
-                message(self, "无法保存设置", "请检查项目文件夹的写入权限。")
+            self.draft["destination"] = result[0]
+            self.folder.setText(result[0])
 
     def proxy_state(self):
-        self.address.setEnabled(self.mode.currentData() == "manual")
+        self.address.setEnabled(self.editing == NETWORK and self.mode.currentData() == "manual")
 
-    def save_proxy(self):
-        try:
-            self.ctrl.set_proxy(self.mode.currentData(), self.address.text().strip())
-            self.address.setText(self.ctrl.settings.get("proxyAddress"))
-            self.result.setText("代理设置已保存。")
-            return True
-        except Exception:
-            self.result.setText("无法保存代理。请检查代理地址和端口。")
-            return False
+    def save_network(self):
+        mode, address = self.mode.currentData(), self.address.text().strip()
+        if mode != self.original["proxyMode"] or mode == "manual" and address != self.original["proxyAddress"]:
+            try:
+                self.ctrl.set_proxy(mode, address)
+            except (MediaError, ValueError) as exc:
+                raise ValueError("代理地址无效，请检查协议、地址和端口。") from exc
+            self.original.update(self.saved_values(NETWORK))
+            self.address.setText(self.original["proxyAddress"])
+        if self.cookie_action:
+            name, args = self.cookie_action
+            try:
+                self.ctrl.command(name, *args)
+            except (MediaError, ValueError) as exc:
+                raise ValueError("凭证文本无效，请选择包含 X 登录记录的标准凭证文件。") from exc
+            self.cookie_action = None
+            self.refresh_cookies()
 
     def test(self):
-        if not self.save_proxy():
-            return
         try:
             self.ctrl.test_connection()
             self.result.setText("正在尝试连接推特……")
@@ -434,55 +878,74 @@ class SettingsView(QWidget):
 
     def refresh_cookies(self):
         try:
-            rows = self.ctrl.cookies()
-            self.cookie_status.setText("已保存 " + "、".join(f"{host}（{count} 条）" for host, count in sorted(rows.items()))
-                                       if rows else "尚未保存推特登录凭证。")
-            self.export_button.setEnabled(bool(rows))
-            self.clear_button.setEnabled(bool(rows))
+            self.cookie_rows = self.ctrl.cookies()
         except Exception:
-            self.cookie_status.setText("无法读取凭证，请重新导入，或点击清空。")
-            self.export_button.setEnabled(False)
-            self.clear_button.setEnabled(True)
+            self.cookie_rows = None
+        self.render_cookies()
+        self.update_cookie_controls()
+
+    def render_cookies(self):
+        rows = self.cookie_rows
+        if rows is None:
+            text = "无法读取凭证，请重新导入，或点击清空。"
+        elif rows:
+            text = "已保存 " + "、".join(f"{host}（{count} 条）" for host, count in sorted(rows.items()))
+        else:
+            text = "尚未保存推特登录凭证。"
+        if self.cookie_action:
+            text += " · 凭证更改待确认"
+        if self.browser_busy and not self.browser_discarded:
+            text += " · 正在读取所选浏览器……"
+        self.cookie_status.setText(text)
+
+    def update_cookie_controls(self):
+        editing = self.editing == NETWORK and not self.browser_busy
+        self.export_button.setEnabled(bool(self.cookie_rows))
+        self.clear_button.setEnabled(editing and (self.cookie_rows != {} or self.cookie_action is not None))
+        self.import_button.setEnabled(editing)
+        self.browser_button.setEnabled(editing)
 
     def import_file(self):
         result = files(self, "导入登录凭证文本", "凭证文本 (*.txt);;所有文件 (*)")
         if result:
             try:
-                self.ctrl.import_cookies(result[0])
-                self.refresh_cookies()
-            except Exception:
+                self.stage_cookie_text(self.ctrl.read_cookie_file(result[0]))
+            except (MediaError, OSError, ValueError):
                 message(self, "无法导入凭证", "请选择含推特登录记录的标准凭证文本，并确认它仍有效。")
 
+    def stage_cookie_text(self, text):
+        if not len(parse_cookies(text, ["x.com", "twitter.com"])):
+            raise ValueError("未找到可用的 X 登录凭证。")
+        self.cookie_action = ("import_cookies", (text,))
+        self.render_cookies()
+        self.update_cookie_controls()
+
     def export_file(self):
-        text = self.ctrl.secrets.read("cookies.dpapi")
-        if not text:
-            message(self, "尚未保存凭证", "请先导入或从本机浏览器读取推特登录凭证。")
-            return
-        default_path = str(Path(self.ctrl.settings.get("destination")) / "x-cookies.txt")
+        default_path = str(Path(self.ctrl.preferences.get("destination")) / "x-cookies.txt")
         target, _ = QFileDialog.getSaveFileName(
               self, "导出推特登录凭证给手机用", default_path, "凭证文本 (*.txt)",
               options=QFileDialog.Option.DontUseNativeDialog)
         if not target:
             return
         try:
-            Path(target).write_text(text.rstrip("\n") + "\n", encoding="utf-8")
+            if not self.ctrl.command("export_cookies", target):
+                message(self, "尚未保存凭证", "请先导入或从本机浏览器读取推特登录凭证。")
+                return
             message(self, "导出完成", f"已导出到：\n{target}\n\n传到手机后在手机端「设置 → 导入登录信息」选择此文件即可。用完建议删掉明文临时文件以保护账号安全。")
         except OSError:
             message(self, "导出失败", "无法写入所选位置，请换一个可写入的文件夹再试。")
 
     def clear(self):
-        try:
-            self.ctrl.secrets.clear("cookies.dpapi")
-            self.refresh_cookies()
-        except OSError:
-            message(self, "凭证没有清空", "请检查项目文件夹的写入权限。")
+        self.cookie_action = ("clear_cookies", ()) if self.cookie_rows != {} else None
+        self.render_cookies()
+        self.update_cookie_controls()
 
     def import_browser(self):
         choice = self.browser.currentData()
-        self.browser_button.setEnabled(False)
-        self.export_button.setEnabled(False)
-        self.clear_button.setEnabled(False)
-        self.cookie_status.setText("正在读取所选浏览器的推特登录凭证……")
+        self.browser_busy = True
+        self.browser_discarded = False
+        self.render_cookies()
+        self.update_locks()
 
         def read():
             try:
@@ -501,18 +964,19 @@ class SettingsView(QWidget):
                         lines.append("\t".join((entry.domain, "TRUE" if entry.domain.startswith(".") else "FALSE",
                             path, "TRUE" if entry.secure else "FALSE", expiry,
                             entry.name, entry.value or "")))
-                text = "\n".join(lines)
-                if not self.ctrl.cookie_summary(parse_cookies(text, ["x.com", "twitter.com"])):
-                    raise ValueError
-                self.ctrl.secrets.write("cookies.dpapi", text)
-                self.browser_result.emit(True)
+                self.browser_result.emit("\n".join(lines))
             except Exception:
-                self.browser_result.emit(False)
+                self.browser_result.emit(None)
 
         threading.Thread(target=read, daemon=True).start()
 
-    def browser_finished(self, ok):
-        self.browser_button.setEnabled(True)
-        self.refresh_cookies()
-        if not ok:
-            message(self, "无法读取浏览器凭证", "请确认浏览器里已登录推特并关闭浏览器后再试。也可以导入凭证文本。")
+    def browser_finished(self, text):
+        self.browser_busy = False
+        self.render_cookies()
+        self.update_locks()
+        if self.browser_discarded or self.editing != NETWORK:
+            return
+        try:
+            self.stage_cookie_text(text or "")
+        except (MediaError, ValueError, OSError):
+            self.bars[NETWORK][0].setText("无法读取浏览器凭证。请确认浏览器已登录 X 并关闭后重试。")

@@ -157,7 +157,16 @@
             "PAUSED",
             "CANCELLED",
             "HDR",
-            "CONTAINER"
+            "CONTAINER",
+            "DURATION_EXCEEDED",
+            "DURATION_UNKNOWN",
+            "SIZE_UNACHIEVABLE",
+            "FILE_TOO_LARGE",
+            "SELECTION_REQUIRED",
+            "TEMP_FULL",
+            "INTAKE_PAUSED",
+            "ASSET_EXPIRED",
+            "CREDENTIAL_CHANGED"
           ]
         },
         {
@@ -215,6 +224,8 @@
         "id": {
           "type": "string"
         },
+        "author": {"type": ["string", "null"]},
+        "reasonCode": {"type": ["string", "null"]},
         "title": {
           "type": "string"
         },
@@ -237,11 +248,15 @@
         "selected": {
           "type": "boolean"
         },
+        "sourceExt": {"type": "string"},
         "qualities": {
           "type": "array",
           "items": {
             "type": "object",
             "properties": {
+              "ext": {"type": "string"},
+              "vcodec": {"type": "string"},
+              "acodec": {"type": "string"},
               "id": {
                 "type": "string"
               },
@@ -254,6 +269,7 @@
               "fps": {
                 "type": "number"
               },
+              "estimatedBytes": {"type": ["integer", "null"], "minimum": 0},
               "hasAudio": {
                 "type": "boolean"
               }
@@ -273,6 +289,8 @@
           "items": {
             "type": "object",
             "properties": {
+              "ext": {"type": "string"},
+              "acodec": {"type": "string"},
               "id": {
                 "type": "string"
               },

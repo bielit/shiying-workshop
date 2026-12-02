@@ -3,6 +3,7 @@ package cn.shiying.workshop.ui
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -10,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.net.Uri
 import cn.shiying.workshop.DEFAULT_FILE_FOLDER
 import cn.shiying.workshop.DirectoryTarget
 import cn.shiying.workshop.OpenCategory
@@ -21,6 +23,9 @@ import java.util.Date
 import cn.shiying.workshop.filenameExtension
 import androidx.compose.ui.unit.dp
 import cn.shiying.workshop.Page
+import cn.shiying.workshop.LibrarySort
+import cn.shiying.workshop.matchesSearch
+import kotlinx.coroutines.delay
 import cn.shiying.workshop.WorkshopViewModel
 import cn.shiying.workshop.data.LocalAsset
 
@@ -31,12 +36,26 @@ fun LibraryScreen(model: WorkshopViewModel, local: List<LocalAsset>, settings: M
     queryOpenApps: (String, String?) -> List<Pair<String, String>>,
     assetDirectory: (LocalAsset) -> DirectoryTarget, openDirectory: (DirectoryTarget) -> Unit,
     share: (String, String) -> Unit, modifier: Modifier = Modifier) {
-    var section by rememberSaveable { mutableStateOf("media") }
+    val section = model.librarySection
+    var mediaSort by rememberSaveable { mutableStateOf(LibrarySort.Newest) }
+    var fileSort by rememberSaveable { mutableStateOf(LibrarySort.Newest) }
+    val sort = if (section == "file") fileSort else mediaSort
+    val listState = rememberLazyListState()
     var openAssetId by rememberSaveable { mutableStateOf<String?>(null) }
     var showMediaFolders by remember { mutableStateOf(false) }
     val remote = section == "computer"
     val files = section == "file"
-    val displayed = local.filter { it.category == section }
+    val displayed = remember(local, section, sort, model.librarySearch) {
+        sort.apply(local.filter { it.category == section && matchesSearch(model.librarySearch, it.name, it.sourceUrl) })
+    }
+    val targetIndex = displayed.indexOfFirst { it.id == model.libraryTarget }
+    LaunchedEffect(model.libraryJump, targetIndex) {
+        if (targetIndex >= 0) {
+            listState.scrollToItem(targetIndex + 1)
+            delay(4200)
+            model.consumeLibraryTarget()
+        }
+    }
     val context = LocalContext.current
     val formatter = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
     displayed.firstOrNull { it.id == openAssetId }?.let { asset ->
@@ -61,15 +80,26 @@ fun LibraryScreen(model: WorkshopViewModel, local: List<LocalAsset>, settings: M
             model.loadAssets(next = false)
         }
     }
-    LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyColumn(modifier, state = listState, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for ((key, caption) in listOf("media" to "影音成品", "file" to "通用下载", "computer" to "电脑成品")) {
-                    FilterChip(selected = section == key, onClick = { section = key; attempted = false },
+                    FilterChip(selected = section == key, onClick = { model.librarySection = key; model.consumeLibraryTarget(); attempted = false },
                         label = { Text(caption) })
                 }
             }
-            if (!remote) Box {
+            if (!remote) {
+                OutlinedTextField(model.librarySearch, { model.librarySearch = it; model.consumeLibraryTarget() },
+                    label = { Text("搜索成品") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    trailingIcon = if (model.librarySearch.isNotEmpty()) {{
+                        TextButton(onClick = { model.librarySearch = "" }) { Text("清空") }
+                    }} else null)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ChoiceField("排序", LibrarySort.entries.map { it.name to it.label }, sort.name, { choice ->
+                        val order = LibrarySort.entries.first { it.name == choice }
+                        if (files) fileSort = order else mediaSort = order
+                    })
+                    Box {
                 OutlinedButton(onClick = {
                     when {
                         files -> defaultDownloadPath(settings).let { openDirectory(DirectoryTarget(it.display, it.path)) }
@@ -86,24 +116,31 @@ fun LibraryScreen(model: WorkshopViewModel, local: List<LocalAsset>, settings: M
                     }
                 }
             }
+                }
+            }
         }
         if (!remote) {
             if (displayed.isEmpty()) item {
-                Secondary(if (files) "还没有通用下载。可在首页粘贴文件直链。" else "手机上还没有影音成品。")
+                Secondary(when {
+                    model.librarySearch.isNotBlank() -> "没有找到匹配的成品。"
+                    files -> "还没有通用下载。可在首页粘贴文件直链。"
+                    else -> "手机上还没有影音成品。"
+                })
             }
             items(displayed, key = { it.id }) { asset ->
                 val category = OpenCategory.fromAsset(asset.category, asset.mime)
                 val directory by produceState<DirectoryTarget?>(null, asset) {
                     value = withContext(Dispatchers.IO) { assetDirectory(asset) }
                 }
-                SectionCard {
+                SectionCard(highlighted = model.libraryTarget == asset.id) {
                     Text(asset.name, style = MaterialTheme.typography.titleMedium)
                     if (files) {
                         val ext = filenameExtension(asset.name)
                         Secondary(listOf(ext.takeIf { it.isNotEmpty() }?.let { ".$it" } ?: "无后缀",
                             formatBytes(asset.size), formatter.format(Date(asset.created))).joinToString(" · "))
                     } else {
-                        Secondary(listOfNotNull(formatBytes(asset.size), asset.duration?.let { formatDuration(it) }).joinToString(" · "))
+                        Secondary(listOfNotNull(formatBytes(asset.size), asset.duration?.let { formatDuration(it) },
+                            formatter.format(Date(asset.created))).joinToString(" · "))
                     }
                     Secondary(directory?.displayPath ?: asset.displayFolder ?: "正在读取保存位置…")
                     if (files) asset.sourceUrl?.let { Secondary(it) }
@@ -111,6 +148,10 @@ fun LibraryScreen(model: WorkshopViewModel, local: List<LocalAsset>, settings: M
                         TextButton(onClick = { open(asset.uri, asset.mime, category, false, null) }) { Text("打开") }
                         TextButton(onClick = { openAssetId = asset.id }, enabled = !model.busy) { Text("打开方式") }
                         TextButton(onClick = { directory?.let(openDirectory) }, enabled = directory != null) { Text("打开目录") }
+                        if (asset.mime.startsWith("video/") || asset.mime.startsWith("audio/") || asset.mime == "image/gif") {
+                            TextButton(onClick = { model.importMedia(listOf(Uri.parse(asset.uri)), asset.name) },
+                                enabled = !model.busy && !model.inspectingMedia) { Text("再转码") }
+                        }
                         if (files) TextButton(onClick = { share(asset.uri, asset.mime) }) { Text("分享") }
                     }
                     if (files) {

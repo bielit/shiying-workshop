@@ -15,22 +15,26 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.collectAsState
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModelProvider
+import androidx.core.view.WindowCompat
 import cn.shiying.workshop.data.LocalAsset
 import cn.shiying.workshop.lan.PairOffer
 import cn.shiying.workshop.service.MediaTaskService
 import cn.shiying.workshop.ui.ChineseScannerActivity
 import cn.shiying.workshop.ui.WorkshopTheme
 import cn.shiying.workshop.ui.WorkshopUi
+import cn.shiying.workshop.ui.useWorkshopDarkTheme
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
@@ -59,8 +63,7 @@ class MainActivity : ComponentActivity() {
             data.clipData?.let { clip -> repeat(clip.itemCount) { index -> clip.getItemAt(index).uri?.let { add(it) } } }
         }.filter { it.scheme == "content" }.distinct()
         if (uris.isNotEmpty()) {
-            val persist = data.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0
-            model.importMedia(uris, persist)
+            model.importMedia(uris)
         }
     }
     private val pickCookies = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -93,7 +96,14 @@ class MainActivity : ComponentActivity() {
         explainNotifications = savedInstanceState?.getBoolean("notificationDialog") == true
         if (savedInstanceState == null) receive(intent)
         setContent {
-            WorkshopTheme {
+            val settings = model.app.repo.settings.collectAsState().value
+            val darkTheme = useWorkshopDarkTheme(settings["appearance"])
+            SideEffect {
+                val bars = WindowCompat.getInsetsController(window, window.decorView)
+                bars.isAppearanceLightStatusBars = !darkTheme
+                bars.isAppearanceLightNavigationBars = !darkTheme
+            }
+            WorkshopTheme(darkTheme) {
                 LaunchedEffect(model.startQueue) {
                     if (model.startQueue) {
                         model.startQueue = false
@@ -195,9 +205,8 @@ class MainActivity : ComponentActivity() {
 
     private fun chooseMedia() {
         pickMedia.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("video/*", "audio/*"))
-            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION))
+            .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     }
 
     private fun chooseFolder() {

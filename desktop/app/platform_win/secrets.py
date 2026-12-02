@@ -2,7 +2,7 @@ import ctypes as c
 import os
 from ctypes import wintypes as w
 
-from ..config import DATA
+from ..config import data_dir
 
 
 class Blob(c.Structure):
@@ -29,8 +29,8 @@ def transform(data, decrypt=False):
 
 
 class Secrets:
-    def __init__(self, directory=DATA / "secrets"):
-        self.directory = directory
+    def __init__(self, directory=None):
+        self.directory = directory if directory is not None else data_dir() / "secrets"
 
     def write(self, name, text):
         tmp = self.directory / (name + ".pending")

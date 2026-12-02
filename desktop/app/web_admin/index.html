@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="system">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>拾影工坊 · 自动化管理台</title>
+  <link rel="stylesheet" href="/admin/admin.css">
+  <script defer src="/admin/admin.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>拾影工坊</span></div>
+    <div class="masthead-actions">
+      <select id="theme" aria-label="界面主题">
+        <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
+      </select>
+      <button id="logout" type="button" data-write hidden>退出</button>
+    </div>
+  </header>
+
+  <main id="gate" class="gate">
+    <section class="panel sign-in" aria-labelledby="login-title">
+      <h1 id="login-title">登录自动化管理台</h1>
+      <p class="muted">公网访问需要同时提供管理员口令和大钥匙。</p>
+      <form id="login" class="stack">
+        <label>管理员口令<input name="password" type="password" maxlength="256" autocomplete="current-password"></label>
+        <label>管理员大钥匙<input name="adminKey" type="password" maxlength="128" autocomplete="off"></label>
+        <button class="primary" type="submit">登录</button>
+        <p id="login-note" role="status"></p>
+      </form>
+    </section>
+  </main>
+
+  <div id="console" class="layout" hidden>
+    <aside class="sidebar">
+      <nav aria-label="管理板块">
+        <button type="button" data-page="overview" aria-controls="overview" aria-current="page">实时状态总览</button>
+        <button type="button" data-page="queue" aria-controls="queue">链接试跑与队列</button>
+        <button type="button" data-page="temp" aria-controls="temp">机器人临时成品区</button>
+        <button type="button" data-page="settings" aria-controls="settings">规则与配置</button>
+      </nav>
+    </aside>
+    <main id="workspace" class="workspace">
+      <p id="connection" class="connection muted" role="status"></p>
+      <p id="notice" class="notice" role="status" hidden></p>
+
+      <section id="overview" data-section>
+        <h1>实时状态总览</h1>
+        <div class="panel block stack">
+          <div class="split">
+            <div><h2 id="engine-status">正在读取引擎状态…</h2><p id="intake-status" class="muted"></p></div>
+            <button id="intake" type="button" class="primary" data-write disabled>暂停接单</button>
+          </div>
+          <dl class="measurements">
+            <div><dt>排队</dt><dd id="queued">—</dd></div>
+            <div><dt>运行</dt><dd id="running">—</dd></div>
+            <div class="quota"><dt>临时区占用</dt><dd id="usage">—</dd><progress id="quota" max="1" value="0" aria-label="临时区占用"></progress></div>
+          </dl>
+        </div>
+        <div class="panel block">
+          <h2>今日统计</h2>
+          <dl class="measurements today">
+            <div><dt>接单</dt><dd id="accepted">—</dd></div>
+            <div><dt>成功</dt><dd id="completed">—</dd></div>
+            <div><dt>复用</dt><dd id="reused">—</dd></div>
+            <div><dt>拦截</dt><dd id="rejected">—</dd></div>
+          </dl>
+        </div>
+      </section>
+
+      <section id="queue" data-section hidden>
+        <h1>链接试跑与队列</h1>
+        <form id="trial" class="panel block stack">
+          <label>测试链接<input name="url" type="url" placeholder="https://…" required maxlength="8192"></label>
+          <div class="fields">
+            <label>动作<select name="action"><option value="inspect">解析摸底</option><option value="deliver">交付成品</option></select></label>
+            <label>来源<select name="sourceType"><option value="media">媒体链接</option><option value="file">文件直链</option></select></label>
+            <label id="preset-field" hidden>交付预设<select name="presetId">
+              <option value="mp4_chat">聊天视频</option><option value="mp4_hd">高清 MP4</option>
+              <option value="audio_mp3">纯音频 MP3</option><option value="audio_m4a">纯音频 M4A</option>
+              <option value="gif_clip">GIF 动图</option><option value="source_copy">原画</option>
+            </select></label>
+            <label id="media-field" hidden>媒体条目（可选）<input name="mediaId" maxlength="256"></label>
+            <label id="size-field" hidden>体积上限（MB，可选）<input name="maxSizeMb" type="number" min="10" max="500" step="1"></label>
+          </div>
+          <div class="actions"><button type="submit" class="primary" data-write>提交试跑</button></div>
+        </form>
+        <div class="panel block">
+          <h2>任务队列</h2>
+          <div id="queue-list" class="records"></div>
+        </div>
+      </section>
+
+      <section id="temp" data-section hidden>
+        <h1>机器人临时成品区</h1>
+        <div class="panel block">
+          <div class="split"><p id="temp-total" class="muted"></p><button id="clear-temp" type="button" class="danger" data-write>清空临时区</button></div>
+          <div id="temp-list" class="records"></div>
+        </div>
+      </section>
+
+      <section id="settings" data-section hidden>
+        <h1>规则与配置</h1>
+        <div class="panel block stack">
+          <h2>监听与管理员凭据</h2>
+          <p id="listener" class="muted"></p><p id="credentials" class="muted"></p>
+          <form id="rotate-admin" class="stack">
+            <label>新管理员口令（至少 16 字符）<input name="password" type="password" maxlength="256" autocomplete="new-password"></label>
+            <label class="check"><input name="rotateKey" type="checkbox"> 换发管理员大钥匙</label>
+            <div class="actions"><button type="submit" class="primary" data-write>更新管理员凭据</button></div>
+          </form>
+        </div>
+        <div class="panel block stack">
+          <h2>机器人小钥匙</h2>
+          <form id="issue" class="inline-form">
+            <label>钥匙备注<input name="note" required maxlength="80" placeholder="如：群聊交付机器人"></label>
+            <button type="submit" class="primary" data-write>签发小钥匙</button>
+          </form>
+          <div id="key-list" class="records"></div>
+        </div>
+        <div class="panel block stack">
+          <div class="split"><h2>接单护栏</h2><p id="guard-revision" class="muted"></p></div>
+          <form id="guard" class="stack">
+            <div id="guard-fields" class="fields"></div>
+            <div class="actions"><button type="submit" class="primary" data-write>保存护栏</button><button id="reload-settings" type="button">刷新配置</button></div>
+          </form>
+        </div>
+        <div class="panel block stack">
+          <h2>代理与测速</h2>
+          <form id="proxy" class="stack">
+            <div class="fields">
+              <label>代理方式<select name="mode"><option value="system">跟随系统</option><option value="direct">直连</option><option value="manual">手动代理</option></select></label>
+              <label>手动代理地址<input name="address" autocomplete="off" maxlength="2048" placeholder="http://主机:端口"></label>
+              <label>代理用户名（选填）<input name="user" autocomplete="off" maxlength="256"></label>
+              <label>代理密码（选填）<input name="password" type="password" autocomplete="new-password" maxlength="256"></label>
+            </div>
+            <div class="actions"><button type="submit" class="primary" data-write>保存代理</button><button id="test-proxy" type="button" data-write>测速</button></div>
+            <p id="proxy-result" class="muted" role="status"></p>
+          </form>
+        </div>
+        <div class="panel block stack">
+          <h2>X 登录凭证</h2>
+          <p id="x-status" class="muted"></p>
+          <form id="upload-x" class="stack">
+            <label>选择 Netscape 凭证文本（最多 5 MiB）<input name="file" type="file" accept=".txt,text/plain" required></label>
+            <div class="actions"><button type="submit" class="primary" data-write>覆盖上传</button><button id="clear-x" type="button" class="danger" data-write>清除凭证</button></div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+  <footer id="version" class="footer">拾影工坊</footer>
+  <dialog id="confirm">
+    <form method="dialog" class="stack">
+      <h2 id="confirm-title"></h2><p id="confirm-detail"></p>
+      <div class="actions"><button value="cancel" autofocus>返回</button><button id="confirm-ok" class="danger" value="ok">确认</button></div>
+    </form>
+  </dialog>
+  <dialog id="one-time">
+    <form method="dialog" class="stack">
+      <h2 id="token-title"></h2><p>请立即妥善保存这把钥匙。弹窗关闭后将只显示末四位。</p>
+      <label>新钥匙<input id="token" readonly autocomplete="off"></label>
+      <div class="actions"><button id="copy-token" type="button">复制钥匙</button><button class="primary" value="ok">完成</button></div>
+      <p id="token-note" role="status"></p>
+    </form>
+  </dialog>
+</body>
+</html>

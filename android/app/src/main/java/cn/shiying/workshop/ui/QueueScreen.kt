@@ -9,6 +9,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import cn.shiying.workshop.Diagnostic
+import cn.shiying.workshop.QueueSection
+import cn.shiying.workshop.matchesSearch
+import cn.shiying.workshop.visibleLink
+import cn.shiying.workshop.data.LocalAsset
 import cn.shiying.workshop.ACTIVE_LOCAL_JOB_STATES
 import cn.shiying.workshop.FINISHED_JOB_STATES
 import cn.shiying.workshop.WorkshopViewModel
@@ -18,77 +22,160 @@ import cn.shiying.workshop.stateLabel
 import cn.shiying.workshop.text
 import org.json.JSONObject
 import java.util.Locale
+import java.util.Date
+import java.text.DateFormat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun QueueScreen(model: WorkshopViewModel, jobs: List<LocalJob>, paired: Boolean,
+fun QueueScreen(model: WorkshopViewModel, jobs: List<LocalJob>, assets: List<LocalAsset>, paired: Boolean,
     localAction: (LocalJob, String) -> Unit, modifier: Modifier = Modifier) {
-    val batches = jobs.groupBy { it.batch }
+    val section = model.queueSection
+    val records by model.history.collectAsState()
+    var search by rememberSaveable { mutableStateOf("") }
+    val downloads = section == QueueSection.Downloads
+    val jobSection = jobs.filter { QueueSection.forKind(it.kind) == section }
+    val parsed = if (downloads) emptyList() else records
+    val jobIds = jobSection.filter { it.kind in setOf("url", "file") }.map { it.id }
+    val parseIds = parsed.map { it.id }
+    val links by produceState<Map<String, String>>(emptyMap(), jobIds, parseIds, search.isBlank()) {
+        value = if (search.isBlank()) emptyMap() else withContext(Dispatchers.IO) {
+            buildMap {
+                jobIds.forEach { id -> model.app.repo.jobLink(id)?.let { put(id, it) } }
+                parsed.forEach { put(it.id, model.app.repo.parseLink(it)) }
+            }
+        }
+    }
+    val byOwner = assets.associateBy { it.owner }
+    val visibleJobs = jobSection.filter { job ->
+        val asset = byOwner[job.options.text("owner") ?: job.id]
+        matchesSearch(search, job.title, job.options.text("filename"), asset?.name, links[job.id], asset?.sourceUrl)
+    }
+    val visibleRecords = parsed.filter { matchesSearch(search, it.title, it.sourceUrl, links[it.id]) }
+    val downloadRemote = model.remoteJobs.filter { QueueSection.forKind(it.data.optString("kind")) == QueueSection.Downloads }
+    val parseRemote = model.remoteJobs - downloadRemote.toSet()
+    val sectionRemote = if (downloads) downloadRemote else parseRemote
+    val visibleRemote = sectionRemote.filter {
+        matchesSearch(search, it.title, it.data.text("filename"), it.data.text("url"), it.data.text("sourceUrl"))
+    }
+    val batches = visibleJobs.groupBy { it.batch }
+    val formatter = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
     var removingId by rememberSaveable { mutableStateOf<String?>(null) }
-    var confirmClear by rememberSaveable { mutableStateOf(false) }
+    var confirmClear by rememberSaveable { mutableStateOf<QueueSection?>(null) }
     val removing = jobs.firstOrNull { it.id == removingId }
-    if (removing != null || confirmClear) AlertDialog(
-        onDismissRequest = { removingId = null; confirmClear = false },
-        title = { Text(if (confirmClear) "清理已结束任务" else "停止并删除任务") },
-        text = { Text(if (confirmClear)
-            "将移除已完成、已取消和失败的任务记录。已保存的文件和暂停的任务会保留。"
-            else "该任务正在进行中，确定停止并从队列移除吗？已保存的文件不会被删除。") },
+    val clearing = confirmClear
+    if (removing != null || clearing != null) AlertDialog(
+        onDismissRequest = { removingId = null; confirmClear = null },
+        title = { Text(if (clearing != null) "清理${clearing.label}" else "停止并删除任务") },
+        text = { Text(if (clearing != null)
+            "移除这个分区的已结束记录。已保存文件和未结束的任务会保留。"
+            else "确定停止并移除这个任务？已保存文件会保留。") },
         confirmButton = {
             TextButton(onClick = {
-                if (confirmClear) model.clearFinishedJobs() else removing?.let { localAction(it, "delete") }
+                if (clearing != null) model.clearFinishedJobs(clearing) else removing?.let { localAction(it, "delete") }
                 removingId = null
-                confirmClear = false
-            }, enabled = !model.busy) { Text(if (confirmClear) "清理" else "停止并删除") }
+                confirmClear = null
+            }, enabled = !model.busy) { Text(if (clearing != null) "清理" else "停止并删除") }
         },
-        dismissButton = { TextButton(onClick = { removingId = null; confirmClear = false }) { Text("返回") } }
+        dismissButton = { TextButton(onClick = { removingId = null; confirmClear = null }) { Text("取消") } }
     )
-    LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-            Text("手机任务", style = MaterialTheme.typography.titleLarge)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { confirmClear = true },
-                    enabled = !model.busy && jobs.any { it.state in FINISHED_JOB_STATES }) { Text("清理已结束") }
-                if (jobs.any { it.state == "queued" } && jobs.none { it.state in ACTIVE_LOCAL_JOB_STATES }) {
-                    FilledTonalButton(onClick = { model.startQueue = true }) { Text("开始处理") }
+    Column(modifier) {
+        TabRow(selectedTabIndex = section.ordinal, containerColor = MaterialTheme.colorScheme.background) {
+            for (tab in QueueSection.entries) {
+                val count = jobs.count { QueueSection.forKind(it.kind) == tab } +
+                    if (tab == QueueSection.Downloads) downloadRemote.size + model.pending.size else records.size + parseRemote.size
+                Tab(section == tab, onClick = { model.queueSection = tab }, text = { Text("${tab.label}（$count）") })
+            }
+        }
+        OutlinedTextField(search, { search = it }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            label = { Text("搜索当前分区") }, placeholder = { Text("标题、文件名或链接") }, singleLine = true,
+            trailingIcon = if (search.isNotEmpty()) {{ TextButton(onClick = { search = "" }) { Text("清空") } }} else null)
+        key(section) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { confirmClear = section },
+                            enabled = !model.busy && (parsed.isNotEmpty() || jobSection.any { it.state in FINISHED_JOB_STATES })) {
+                            Text("清理已结束")
+                        }
+                        if (downloads && jobs.any { it.state == "queued" } && jobs.none { it.state in ACTIVE_LOCAL_JOB_STATES }) {
+                            FilledTonalButton(onClick = { model.startQueue = true }) { Text("开始处理") }
+                        }
+                    }
+                    if (visibleJobs.isEmpty() && visibleRecords.isEmpty() && visibleRemote.isEmpty() &&
+                        (!downloads || model.pending.isEmpty() || search.isNotBlank())) {
+                        Secondary(when {
+                            search.isNotBlank() -> "没有找到匹配的记录。"
+                            downloads -> "还没有下载或转换任务。"
+                            else -> "解析网页或检查直链后，记录会显示在这里。"
+                        })
+                    }
+                }
+                items(visibleRecords, key = { "parse:${it.id}" }) { record ->
+                    SectionCard {
+                        Text(record.title, style = MaterialTheme.typography.titleMedium)
+                        val category = if (record.kind == "probe_file") "直链探测" else "网页解析"
+                        val date = formatter.format(Date(record.createdAt))
+                        Secondary("$category · ${visibleLink(record.sourceUrl)} · $date")
+                        if (record.state == "failed") {
+                            StatusBadge("解析失败", BadgeTone.Problem)
+                            record.details.text("message")?.let { Problem(it) }
+                            record.details.optJSONObject("debug")?.let { DiagnosticButton(Diagnostic.fromJson(it)) }
+                        } else {
+                            StatusBadge(if (record.kind == "probe_url") "已解析 ${record.count} 项" else "已探测", BadgeTone.Positive)
+                        }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { model.reopenParse(record) }, enabled = !model.busy) {
+                                Text(if (record.state == "failed") "重试" else if (record.kind == "probe_file") "重新检查" else "查看解析")
+                            }
+                            TextButton(onClick = { model.removeParse(record.id) }, enabled = !model.busy) { Text("移除") }
+                        }
+                    }
+                }
+                for ((batch, list) in batches) {
+                    if (list.size > 1) item("batch:$batch") {
+                        val completed = list.count { it.state == "completed" }
+                        Secondary("本批已完成 $completed / ${list.size} 项")
+                    }
+                    items(list, key = { it.id }) { job ->
+                        val saved = job.state == "completed" && byOwner.containsKey(job.options.text("owner") ?: job.id)
+                        val options = actions(job.state) + (if (saved) listOf("library" to "去成品库查看") else emptyList()) +
+                            ("delete" to "删除")
+                        TaskCard(job.title, job.state, job.stage, job.details, model.app.errorLabel(job.details.text("code")),
+                            options, { action ->
+                                when {
+                                    action == "library" -> model.showSavedAsset(job)
+                                    action == "delete" && job.state in ACTIVE_LOCAL_JOB_STATES -> removingId = job.id
+                                    else -> localAction(job, action)
+                                }
+                            }, !model.busy)
+                    }
+                }
+                if (downloads && (search.isBlank() || visibleRemote.isNotEmpty())) item {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("电脑任务", style = MaterialTheme.typography.titleLarge)
+                        if (paired) TextButton(onClick = model::refreshComputer) { Text("刷新") }
+                    }
+                    if (!paired) Secondary("配对后可以在手机上查看电脑任务。")
+                    else if (sectionRemote.isEmpty() && model.pending.isEmpty() && model.remoteIssue == null)
+                        Secondary("还没有交给这台电脑的任务。")
+                    model.remoteIssue?.let { Problem(it) }
+                }
+                if (downloads && search.isBlank()) items(model.pending, key = { "pending:$it" }) { id ->
+                    SectionCard {
+                        Text("等待确认的电脑任务", style = MaterialTheme.typography.titleMedium)
+                        Secondary("电脑还没确认收到。重试会沿用原来的提交编号。")
+                        TextButton(onClick = { model.retrySubmission(id) }, enabled = !model.busy) { Text("重新提交") }
+                    }
+                }
+                items(visibleRemote, key = { "remote:" + it.id }) { job ->
+                    TaskCard(job.title, job.state, job.data.text("stage").orEmpty(), job.data,
+                        model.app.errorLabel(job.data.text("errorCode")), actions(job.state, remote = true),
+                        { model.remoteAction(job, it) }, !model.busy)
                 }
             }
-            if (jobs.isEmpty()) Secondary("还没有手机任务。解析链接或选择本机文件后，就能在这里看进度。")
-            else Secondary("删除任务会保留已保存的文件。")
-        }
-        for ((batch, list) in batches) {
-            if (list.size > 1) item("batch:$batch") {
-                val completed = list.count { it.state == "completed" }
-                Secondary("本批已完成 $completed / " + list.size + " 项")
-            }
-            items(list, key = { it.id }) { job ->
-                TaskCard(job.title, job.state, job.stage, job.details, model.app.errorLabel(job.details.text("code")),
-                    actions(job.state) + ("delete" to "删除"), { action ->
-                        if (action == "delete" && job.state in ACTIVE_LOCAL_JOB_STATES) removingId = job.id
-                        else localAction(job, action)
-                    }, !model.busy)
-            }
-        }
-        item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("电脑任务", style = MaterialTheme.typography.titleLarge)
-                if (paired) TextButton(onClick = model::refreshComputer) { Text("刷新") }
-            }
-            if (!paired) Secondary("在设置里连接电脑后，可以在手机上查看电脑任务。")
-            else if (model.remoteJobs.isEmpty() && model.pending.isEmpty() && model.remoteIssue == null)
-                Secondary("还没有交给这台电脑的任务。")
-            model.remoteIssue?.let { Problem(it) }
-        }
-        items(model.pending, key = { "pending:$it" }) { id ->
-            SectionCard {
-                Text("等待确认的电脑任务", style = MaterialTheme.typography.titleMedium)
-                Secondary("电脑还没确认收到。重试会沿用原来的提交编号。")
-                TextButton(onClick = { model.retrySubmission(id) }, enabled = !model.busy) { Text("重新提交") }
-            }
-        }
-        items(model.remoteJobs, key = { "remote:" + it.id }) { job ->
-            TaskCard(job.title, job.state, job.data.text("stage").orEmpty(), job.data,
-                model.app.errorLabel(job.data.text("errorCode")), actions(job.state, remote = true),
-                { model.remoteAction(job, it) }, !model.busy)
         }
     }
 }
@@ -102,13 +189,19 @@ private fun TaskCard(title: String, state: String, stage: String, data: JSONObje
             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
         val current = if (state == "running" && stage.isNotBlank()) stateLabel(stage) else stateLabel(state)
         val percent = data.number("percent")?.coerceIn(0, if (state == "completed") 100 else 99)
-        Secondary(current + (percent?.let { " · $it%" } ?: ""))
+        val tone = when (state) {
+            "completed" -> BadgeTone.Positive
+            "failed", "needs_attention" -> BadgeTone.Problem
+            "paused", "retry_wait" -> BadgeTone.Attention
+            else -> BadgeTone.Neutral
+        }
+        StatusBadge(current + (percent?.let { " · $it%" } ?: ""), tone)
         if (percent != null) LinearProgressIndicator(progress = { percent / 100f }, Modifier.fillMaxWidth())
         else if (state in progressing) LinearProgressIndicator(Modifier.fillMaxWidth())
         val size = data.number("receivedBytes")?.let { received ->
             formatBytes(received) + (data.number("totalBytes")?.let { " / " + formatBytes(it) } ?: "")
         }
-        val throughput = data.number("bytesPerSecond")?.let { formatBytes(it) + "/秒" }
+        val throughput = data.number("bytesPerSecond")?.let { formatRate(it) }
         val processed = data.number("processedMs")?.let { "已处理 " + formatDuration(it) }
         val threads = data.number("threads")?.let { "$it 个活跃线程" }
         val eta = data.number("etaSeconds")?.let { "剩余 " + formatDuration(it * 1000) }
@@ -153,8 +246,12 @@ private fun actions(state: String, remote: Boolean = false): List<Pair<String, S
 }
 
 internal fun formatBytes(bytes: Long): String = when {
-    bytes < 1024 -> "$bytes 字节"
+    bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0)
     bytes < 1024L * 1024 * 1024 -> String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024))
     else -> String.format(Locale.ROOT, "%.1f GB", bytes / (1024.0 * 1024 * 1024))
 }
+
+private fun formatRate(bytes: Long): String = if (bytes >= 1024L * 1024)
+    String.format(Locale.ROOT, "%.1f MB/s", bytes / (1024.0 * 1024))
+    else String.format(Locale.ROOT, "%.1f KB/s", bytes / 1024.0)

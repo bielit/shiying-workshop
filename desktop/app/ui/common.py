@@ -1,10 +1,14 @@
 from pathlib import Path
 import subprocess
 
-from PySide6.QtCore import QUrl, Qt
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
-                               QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QUrl, Qt
+from PySide6.QtGui import QAction, QDesktopServices, QPainter, QWheelEvent
+from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+                               QFrame, QHBoxLayout, QLabel, QLineEdit, QSpinBox,
+                               QMessageBox, QPlainTextEdit, QPushButton, QStyle, QStyleOptionComboBox,
+                               QVBoxLayout, QWidget)
+
+from .icons import IconLabel, bind, color, draw
 
 
 def label(text, role=None, wrap=False):
@@ -16,30 +20,95 @@ def label(text, role=None, wrap=False):
     return widget
 
 
-def button(text, action, role=None):
+def button(text, action, role=None, *, icon=None):
     widget = QPushButton(text)
     if role:
         widget.setProperty("role", role)
+    if icon:
+        tone = {"primary": "primary", "soft": "accent", "undo": "danger"}.get(role, "normal")
+        bind(widget, icon, size=18 if role == "nav" else 16, tone=tone)
     widget.clicked.connect(action)
     return widget
+
+
+def add_search_icon(field):
+    action = QAction(field)
+    action.setEnabled(False)
+    bind(action, "search")
+    field.addAction(action, QLineEdit.ActionPosition.LeadingPosition)
+
+
+class ComboBox(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        arrow = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, option,
+                                            QStyle.SubControl.SC_ComboBoxArrow, self)
+        center = QRectF(arrow).center()
+        painter = QPainter(self)
+        if not self.isEnabled():
+            painter.setOpacity(0.65)
+        draw(painter, "down", color("normal"), QRectF(center.x() - 7, center.y() - 7, 14, 14))
+        painter.end()
+
+
+def style_property(widget, name, value):
+    if widget.property(name) != value:
+        widget.setProperty(name, value)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
+
+
+def badge(text, tone="info"):
+    widget = label(text, "badge")
+    widget.setProperty("tone", tone)
+    return widget
+
+
+class EmptyState(QFrame):
+    def __init__(self, icon, title, description=""):
+        super().__init__()
+        self.setObjectName("emptyState")
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(20, 24, 20, 24)
+        self.body.setSpacing(8)
+        self.body.addWidget(IconLabel(icon), 0, Qt.AlignmentFlag.AlignHCenter)
+        self.title = label(title, "sectionTitle", True)
+        self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body.addWidget(self.title)
+        if description:
+            self.description = label(description, "muted", True)
+            self.description.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.body.addWidget(self.description)
+
+    def text(self):
+        return self.title.text()
+
+    def setText(self, text):
+        self.title.setText(text)
 
 
 def card():
     pane = QFrame()
     pane.setObjectName("card")
     layout = QVBoxLayout(pane)
-    layout.setContentsMargins(18, 15, 18, 15)
-    layout.setSpacing(9)
+    layout.setContentsMargins(18, 18, 18, 18)
+    layout.setSpacing(10)
     return pane, layout
 
 
 def page(title, description):
     pane = QWidget()
     layout = QVBoxLayout(pane)
-    layout.setContentsMargins(28, 20, 28, 22)
+    layout.setContentsMargins(24, 22, 24, 22)
     layout.setSpacing(14)
-    layout.addWidget(label(title, "pageTitle"))
-    layout.addWidget(label(description, "muted", True))
+    heading = QVBoxLayout()
+    heading.setSpacing(5)
+    heading.addWidget(label(title, "pageTitle"))
+    heading.addWidget(label(description, "muted", True))
+    layout.addLayout(heading)
     return pane, layout
 
 
@@ -92,7 +161,7 @@ def show_diagnostic(parent, debug):
         QApplication.clipboard().setText(text)
         copy.setText("已复制")
 
-    copy = button("一键复制", copy_details)
+    copy = button("一键复制", copy_details, icon="copy")
     controls.addWidget(copy)
     controls.addWidget(button("关闭", dialog.accept))
     layout.addLayout(controls)
@@ -223,10 +292,66 @@ def pick_open_program(parent, path, category, settings, on_saved=None):
 def size(value):
     if value is None:
         return "未知"
-    for scale, unit in ((1024**3, "吉字节"), (1024**2, "兆字节"), (1024, "千字节")):
+    for scale, unit in ((1024**3, "GB"), (1024**2, "MB"), (1024, "KB")):
         if value >= scale:
-            return f"{value / scale:.1f} {unit}"
-    return f"{value} 字节"
+            amount = f"{value / scale:.1f}".removesuffix(".0")
+            return f"{amount} {unit}"
+    return f"{value} B"
+
+
+def speed(value):
+    return size(round(value)) + "/s" if value is not None else "未知"
+
+
+class WheelGuard(QObject):
+    controls = (QComboBox, QSpinBox, QDoubleSpinBox)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind not in (QEvent.Type.MouseButtonPress, QEvent.Type.FocusOut, QEvent.Type.Wheel,
+                        QEvent.Type.Hide, QEvent.Type.EnabledChange):
+            return False
+        control = watched.parentWidget() if isinstance(watched, QLineEdit) else watched
+        if not isinstance(control, self.controls):
+            return False
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            control.setProperty("wheelArmed", True)
+        elif kind == QEvent.Type.FocusOut:
+            # The combo's own popup briefly holds keyboard focus on its behalf.
+            popup = isinstance(control, QComboBox) and (
+                event.reason() == Qt.FocusReason.PopupFocusReason or control.view().isVisible())
+            if not popup:
+                control.setProperty("wheelArmed", False)
+        elif kind in (QEvent.Type.Hide, QEvent.Type.EnabledChange):
+            control.setProperty("wheelArmed", False)
+        elif kind == QEvent.Type.Wheel:
+            if not (control.isEnabled() and control.hasFocus() and control.property("wheelArmed")):
+                event.ignore()
+                self.scroll_parent(control, event)
+                return True
+        return False
+
+    @staticmethod
+    def scroll_parent(control, event):
+        parent = control.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QAbstractScrollArea):
+                viewport = parent.viewport()
+                position = QPointF(viewport.mapFromGlobal(event.globalPosition().toPoint()))
+                forwarded = QWheelEvent(position, event.globalPosition(), event.pixelDelta(), event.angleDelta(),
+                                        event.buttons(), event.modifiers(), event.phase(), event.inverted(),
+                                        event.source(), event.pointingDevice())
+                QApplication.sendEvent(viewport, forwarded)
+                if forwarded.isAccepted():
+                    event.accept()
+                    return
+            parent = parent.parentWidget()
+
+
+def install_wheel_guard():
+    app = QApplication.instance()
+    if app.findChild(WheelGuard) is None:
+        app.installEventFilter(WheelGuard(app))
 
 
 def duration(ms):

@@ -258,6 +258,60 @@
       "message": "所选轨道不能放入这个容器。",
       "retryable": false,
       "action": "重新选择轨道或预设"
+    },
+    "DURATION_EXCEEDED": {
+      "number": "E144",
+      "message": "媒体时长超过当前接收上限。",
+      "retryable": false,
+      "action": "选择时长更短的原始条目"
+    },
+    "DURATION_UNKNOWN": {
+      "number": "E145",
+      "message": "未能确认媒体时长。",
+      "retryable": false,
+      "action": "尝试可探测时长的来源"
+    },
+    "SIZE_UNACHIEVABLE": {
+      "number": "E146",
+      "message": "在当前体积上限内无法输出符合要求的成品。",
+      "retryable": false,
+      "action": "发送较短的媒体或提高体积上限"
+    },
+    "FILE_TOO_LARGE": {
+      "number": "E147",
+      "message": "普通文件超过体积上限。",
+      "retryable": false,
+      "action": "选择较小的文件或提高体积上限"
+    },
+    "SELECTION_REQUIRED": {
+      "number": "E148",
+      "message": "链接含有多个条目，请选择要交付的条目。",
+      "retryable": false,
+      "action": "提交选定条目的 mediaId"
+    },
+    "TEMP_FULL": {
+      "number": "E149",
+      "message": "临时区容量不足。",
+      "retryable": true,
+      "action": "稍后重试或清理临时成品"
+    },
+    "INTAKE_PAUSED": {
+      "number": "E150",
+      "message": "自动化暂时停止接单。",
+      "retryable": true,
+      "action": "恢复接单后重试"
+    },
+    "ASSET_EXPIRED": {
+      "number": "E151",
+      "message": "临时成品已经失效或到期。",
+      "retryable": false,
+      "action": "重新提交链接"
+    },
+    "CREDENTIAL_CHANGED": {
+      "number": "E152",
+      "message": "来源认证凭证已更新。",
+      "retryable": false,
+      "action": "重新提交链接"
     }
   }
 }

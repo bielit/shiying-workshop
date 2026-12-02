@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import os
 import socket
 import subprocess
 import threading
@@ -44,6 +45,8 @@ class Network:
 
 
 def private_networks():
+    if os.name != "nt":
+        return linux_networks()
     script = """
 $ErrorActionPreference='Stop'
 $physical = @(Get-NetAdapter -Physical | Where-Object Status -eq Up | ForEach-Object ifIndex)
@@ -63,6 +66,16 @@ $profiles = @(Get-NetConnectionProfile | Where-Object NetworkCategory -eq Privat
         return []
 
 
+def linux_networks():
+    try:
+        result = subprocess.run(["ip", "-j", "-4", "address", "show", "up", "scope", "global"],
+                                capture_output=True, check=True, timeout=3)
+        return [Network(addr["local"], addr["prefixlen"]) for interface in json.loads(result.stdout)
+                for addr in interface.get("addr_info", ()) if private_ip(addr["local"])]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
 def uuid_value(value):
     try:
         return str(uuid.UUID(value))
@@ -78,7 +91,7 @@ def error_response(exc):
 
 
 def make_app(repo, pairing, network, active=lambda: True, port=8765, destination=lambda: None):
-    from fastapi import FastAPI, Request
+    from fastapi import APIRouter, FastAPI, Request
     from fastapi.responses import Response, StreamingResponse
     from starlette.concurrency import run_in_threadpool
     from starlette.middleware import Middleware
@@ -98,7 +111,9 @@ def make_app(repo, pairing, network, active=lambda: True, port=8765, destination
                     return
             await self.app(scope, receive, send)
 
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, middleware=[Middleware(LocalOnly)])
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False,
+                  middleware=[Middleware(LocalOnly)])
+    router = APIRouter()
 
     @app.exception_handler(ApiError)
     async def handle(_, exc):
@@ -137,14 +152,14 @@ def make_app(repo, pairing, network, active=lambda: True, port=8765, destination
         except (ValueError, MediaError):
             raise ApiError(422, "PARAMETER", "请检查提交的内容和选项。") from None
 
-    @app.post("/api/v1/pair", status_code=201)
+    @router.post("/pair", status_code=201)
     async def pair(request: Request):
         data = await body(request, "/pair")
         if not active():
             raise ApiError(403, "FORBIDDEN", "手机连接已关闭。")
         return await run_in_threadpool(pairing.pair, data["code"], data["deviceName"])
 
-    @app.post("/api/v1/jobs", status_code=202)
+    @router.post("/jobs", status_code=202)
     async def submit(request: Request):
         device = auth(request)
         idem = uuid_value(request.headers.get("Idempotency-Key"))
@@ -184,7 +199,7 @@ def make_app(repo, pairing, network, active=lambda: True, port=8765, destination
             raise ApiError(403, "FORBIDDEN", "只能查看和操作这部手机提交的任务。")
         return row
 
-    @app.get("/api/v1/jobs")
+    @router.get("/jobs")
     def jobs(request: Request):
         device = auth(request)
         batch = uuid_value(request.query_params.get("batchId"))
@@ -195,11 +210,11 @@ def make_app(repo, pairing, network, active=lambda: True, port=8765, destination
             raise ApiError(403, "FORBIDDEN", "只能查看这部手机提交的任务。")
         return {"items": [repo.public(job) for job in repo.snapshot(batch, device)]}
 
-    @app.get("/api/v1/jobs/{jobId}")
+    @router.get("/jobs/{jobId}")
     def job(request: Request, jobId: str):
         return repo.public(owned_job(jobId, auth(request)))
 
-    @app.post("/api/v1/jobs/{jobId}/actions", status_code=202)
+    @router.post("/jobs/{jobId}/actions", status_code=202)
     async def action(request: Request, jobId: str):
         device = auth(request)
         row = owned_job(jobId, device)
@@ -212,7 +227,7 @@ def make_app(repo, pairing, network, active=lambda: True, port=8765, destination
         except Conflict:
             raise ApiError(409, "CONFLICT", "任务当前无法执行这个操作。") from None
 
-    @app.get("/api/v1/assets")
+    @router.get("/assets")
     def assets(request: Request):
         auth(request)
         try:
@@ -222,7 +237,7 @@ def make_app(repo, pairing, network, active=lambda: True, port=8765, destination
         cursor = request.query_params.get("cursor")
         return page(repo, uuid_value(cursor) if cursor is not None else None, limit)
 
-    @app.api_route("/api/v1/assets/{id}/content", methods=["GET", "HEAD"])
+    @router.api_route("/assets/{id}/content", methods=["GET", "HEAD"])
     def content(request: Request, id: str):
         auth(request)
         row, path = open_asset(repo, uuid_value(id))
@@ -261,7 +276,7 @@ def make_app(repo, pairing, network, active=lambda: True, port=8765, destination
 
         return StreamingResponse(stream(), status_code=status, headers=headers, media_type=row["mime"])
 
-    @app.get("/api/v1/events")
+    @router.get("/events")
     async def events(request: Request):
         device = auth(request)
         try:
@@ -297,6 +312,8 @@ def make_app(repo, pairing, network, active=lambda: True, port=8765, destination
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store"})
 
+    app.include_router(router, prefix="/api/v1")
+    app.include_router(router, prefix="/api/lan/v1")
     return app
 
 
@@ -372,3 +389,5 @@ class LanServer:
         self.stop()
         if self.thread:
             self.thread.join(timeout=3)
+            if self.thread.is_alive():
+                raise TimeoutError("手机监听未在停机时限内退出")

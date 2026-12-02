@@ -18,6 +18,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import cn.shiying.workshop.OriginalFormat
 import cn.shiying.workshop.TrackChoice
 import cn.shiying.workshop.WorkshopViewModel
 import cn.shiying.workshop.items
@@ -34,14 +35,18 @@ fun PreviewScreen(model: WorkshopViewModel, paired: Boolean, modifier: Modifier 
         mutableStateMapOf(*rows.map { it.key to it.details.optBoolean("selected", true) }.toTypedArray())
     }
     val tracks = remember(rows) { mutableStateMapOf<String, TrackChoice>() }
-    var presetId by rememberSaveable(rows.any { it.localPath != null }) { mutableStateOf("mp4_hd") }
-    val preset = presets.first { it.id == presetId }
-    val fields = remember(preset.id) { mutableStateMapOf<String, String>() }
-    var edit by rememberSaveable { mutableStateOf(false) }
-    var endByTime by rememberSaveable { mutableStateOf(false) }
+    var keepSource by rememberSaveable(rows.firstOrNull()?.key) { mutableStateOf(true) }
+    val transcodePresets = presets.filter { it.id != "source_copy" }
+    val preset = transcodePresets.first { it.id == model.conversionPreset }
+    val fields = model.conversionFields
+    var detailsKey by rememberSaveable { mutableStateOf<String?>(null) }
     var computer by rememberSaveable { mutableStateOf(false) }
     val canSend = paired && rows.all { it.source != null }
     val selected = rows.count { selection[it.key] == true }
+    val formats = rows.associate { it.key to it.originalFormat(tracks[it.key] ?: TrackChoice(it.videoId, it.audioId)) }
+    rows.firstOrNull { it.key == detailsKey }?.let { row ->
+        formats[row.key]?.let { FormatDetails(row.title, it) { detailsKey = null } }
+    }
     Column(modifier) {
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -74,16 +79,21 @@ fun PreviewScreen(model: WorkshopViewModel, paired: Boolean, modifier: Modifier 
                     val info = listOfNotNull(row.details.text("label"), duration,
                         if (row.localPath != null) "本机文件" else null).joinToString(" · ")
                     if (info.isNotBlank()) Secondary(info)
+                    val format = formats.getValue(row.key)
+                    Text(format.sourceLabel, style = MaterialTheme.typography.bodyMedium)
+                    Secondary("无损封装预计保存 · " + format.outputLabel())
+                    Secondary(format.compatibility)
+                    TextButton(onClick = { detailsKey = row.key }) { Text("查看格式详情") }
                     if (row.source != null) {
                         val quality = row.details.items("qualities").map {
                             val size = if (it.optInt("height") == 0) "原始画面" else
                                 it.optInt("width").toString() + " × " + it.optInt("height")
-                            val fps = it.optInt("fps").takeIf { n -> n > 0 }?.let { n -> " · $n 帧" }.orEmpty()
+                            val fps = it.optInt("fps").takeIf { n -> n > 0 }?.let { n -> " · $n FPS" }.orEmpty()
                             it.getString("id") to (size + fps)
                         }
                         val audio = row.details.items("audioTracks").map {
                             val language = it.text("language")?.takeUnless { label -> label in setOf("und", "未标注") }
-                            val kbps = it.optInt("kbps").takeIf { n -> n > 0 }?.let { n -> "$n 千比特每秒" }
+                            val kbps = it.optInt("kbps").takeIf { n -> n > 0 }?.let { n -> "$n kbps" }
                             val channels = it.optInt("channels").takeIf { n -> n > 0 }?.let { n -> "$n 声道" }
                             val embedded = if (it.optBoolean("embedded")) "视频内置" else "独立音轨"
                             it.getString("id") to listOfNotNull(language?.let { tag -> "语言 $tag" },
@@ -101,42 +111,36 @@ fun PreviewScreen(model: WorkshopViewModel, paired: Boolean, modifier: Modifier 
             item {
                 SectionCard {
                     Text("保存格式", style = MaterialTheme.typography.titleMedium)
-                    ChoiceField("转换方案", presets.map { it.id to it.name }, preset.id, { presetId = it ?: presetId })
-                    Secondary(preset.description)
-                    val estimated = when (preset.id) {
-                        "mp4_hd" -> if (fields.values.all { it.isBlank() })
-                            "预计优先极速封装，画面或音轨规格不兼容时再转换。"
-                            else "按高级参数处理，检查媒体后确定封装或重编码。"
-                        "mp4_chat" -> "预计重新压缩画面和声音。"
-                        "audio_mp3" -> "预计将音轨编码为 MP3。"
-                        "audio_m4a" -> "兼容的 AAC 音轨可直接封装，其余音轨会转换。"
-                        "gif_clip" -> "预计截取片段并编码为循环动图。"
-                        else -> "预计直接封装原始画面和音轨。"
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(keepSource,
+                        role = Role.Switch) { keepSource = it }, verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("不转格式，保留原文件", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        Switch(keepSource, onCheckedChange = null)
                     }
-                    Secondary(estimated)
-                    if (preset.specs.isNotEmpty()) TextButton(onClick = { edit = !edit }) {
-                        Text(if (edit) "收起高级设置" else "展开高级设置")
+                    val picked = rows.filter { selection[it.key] == true }
+                    val selectedFormats = picked.map { formats.getValue(it.key) }.distinct()
+                    if (selectedFormats.isNotEmpty()) {
+                        val summary = selectedFormats.take(3).map { "${it.sourceLabel} → ${it.outputLabel()}" }
+                        summary.forEach { Secondary(it) }
+                        if (selectedFormats.size > summary.size) Secondary("其他格式见上方媒体卡片。")
+                        if (selectedFormats.size == 1) Secondary(selectedFormats.single().compatibility)
+                        if (picked.size == 1) TextButton(onClick = { detailsKey = picked.single().key }) { Text("查看格式详情") }
                     }
-                    if (edit && preset.specs.isNotEmpty()) {
-                        ChoiceField("剪辑方式", listOf("duration" to "填写片段时长", "end" to "填写结束时间"),
-                            if (endByTime) "end" else "duration", {
-                                endByTime = it == "end"
-                                fields.remove(if (endByTime) "durationMs" else "endMs")
-                            })
-                        for (spec in preset.specs.filter { if (endByTime) it.key != "durationMs" else it.key != "endMs" }) {
-                            val unit = when (spec.key) {
-                                "startMs", "endMs", "durationMs" -> "（毫秒）"
-                                "videoKbps" -> "（千比特每秒）"
-                                "maxWidth", "maxHeight", "gifWidth" -> "（像素）"
-                                else -> ""
-                            }
-                            OutlinedTextField(value = fields[spec.key].orEmpty(), onValueChange = { fields[spec.key] = it },
-                                label = { Text(spec.title + unit) },
-                                placeholder = { Text(spec.default?.let { "默认 $it" } ?: "自动") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                singleLine = true, modifier = Modifier.fillMaxWidth())
+                    ChoiceField("转换方案", transcodePresets.map { it.id to it.name }, preset.id, {
+                        if (it != null && it != preset.id) {
+                            model.conversionPreset = it
+                            fields.clear()
                         }
+                    }, enabled = !keepSource)
+                    if (!keepSource) Secondary(preset.description)
+                    if (preset.specs.isNotEmpty()) TextButton(onClick = { model.conversionEdit = !model.conversionEdit },
+                        enabled = !keepSource) {
+                        Text(if (model.conversionEdit) "收起高级设置" else "展开高级设置")
                     }
+                    if (model.conversionEdit) AdvancedFields(preset, fields, model.conversionEndByTime, { endByTime ->
+                        model.conversionEndByTime = endByTime
+                        fields.remove(if (endByTime) "durationMs" else "endMs")
+                    }, { key, value -> fields[key] = value }, enabled = !keepSource)
                     ChoiceField("在哪里处理",
                         if (canSend) listOf("phone" to "手机本地处理", "computer" to "交给已配对电脑")
                         else listOf("phone" to "手机本地处理"),
@@ -151,13 +155,58 @@ fun PreviewScreen(model: WorkshopViewModel, paired: Boolean, modifier: Modifier 
                     val picked = rows.filter { selection[it.key] == true }.map {
                         it to (tracks[it.key] ?: TrackChoice(it.videoId, it.audioId))
                     }
-                    model.enqueue(picked, preset, fields.toMap(), computer && canSend)
+                    val target = if (keepSource) presets.first { it.id == "source_copy" } else preset
+                    model.enqueue(picked, target, if (keepSource) emptyMap() else fields.toMap(), computer && canSend)
                 }, enabled = selected > 0 && !model.busy, modifier = Modifier.fillMaxWidth()) {
                     Text(if (model.busy) "正在处理…" else if (computer && canSend) "交给电脑下载并保存"
-                        else if (rows.all { it.localPath != null }) "转格式并保存" else "下载并保存")
+                        else "下载并保存")
                 }
             }
         }
+    }
+}
+
+private fun OriginalFormat.outputLabel(): String = outputExtension?.let { ".$it" } ?: "保存时确定"
+
+@Composable
+private fun FormatDetails(title: String, format: OriginalFormat, close: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("格式详情") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Secondary("原文件 · ${format.sourceLabel}")
+                if (format.separate) {
+                    Secondary("独立音轨 · " + (format.audioExtension?.let { ".$it" } ?: "后缀未知"))
+                }
+                Secondary("无损封装预计保存 · ${format.outputLabel()}")
+                Secondary("保留原始编码。音视频可能会合并到另一个容器。")
+                Secondary(format.compatibility)
+            }
+        },
+        confirmButton = { TextButton(onClick = close) { Text("关闭") } }
+    )
+}
+
+@Composable
+internal fun AdvancedFields(preset: cn.shiying.workshop.Preset, fields: Map<String, String>, endByTime: Boolean,
+    onEndByTime: (Boolean) -> Unit, onChange: (String, String) -> Unit, enabled: Boolean) {
+    if (preset.specs.isEmpty()) return
+    ChoiceField("剪辑方式", listOf("duration" to "填写片段时长", "end" to "填写结束时间"),
+        if (endByTime) "end" else "duration", { onEndByTime(it == "end") }, enabled)
+    for (spec in preset.specs.filter { if (endByTime) it.key != "durationMs" else it.key != "endMs" }) {
+        val unit = when (spec.key) {
+            "startMs", "endMs", "durationMs" -> "（毫秒）"
+            "videoKbps" -> " (kbps)"
+            "maxWidth", "maxHeight", "gifWidth" -> "（像素）"
+            else -> ""
+        }
+        OutlinedTextField(value = fields[spec.key].orEmpty(), onValueChange = { onChange(spec.key, it) },
+            label = { Text(spec.title + unit) }, enabled = enabled,
+            placeholder = { Text(spec.default?.let { "默认 $it" } ?: "自动") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            singleLine = true, modifier = Modifier.fillMaxWidth())
     }
 }
 

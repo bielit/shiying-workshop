@@ -77,6 +77,7 @@ class WorkshopApp : Application() {
                     RemoteAsset.read(job.options.getJSONObject("asset")))
             }
         }
+        if (job.kind == "local") publisher.discardInput(job.options.text("input"))
     }
 
     private fun assetJson(name: String) =
@@ -112,10 +113,13 @@ class WorkshopApp : Application() {
         val items = mutableListOf<PreviewMedia>()
         val request = networkPayload("probe_url", link.selectedUrl)
             .put("coverDir", File(cacheDir, "preview_covers").path)
-        worker.run(newId(), 1, request) { event ->
+        val result = worker.run(newId(), 1, request) { event ->
             if (event.type == "metadata") items += event.payload.items("items").map { item ->
                 PreviewMedia(newId(), item.optString("title", "未命名媒体"), link, details = item)
             }
+        }
+        if (result.state != "completed" || items.isEmpty()) {
+            throw WorkshopException("没找到能保存的视频或音频。", "NO_MEDIA")
         }
         repo.recordParse(link, items)
         items
@@ -130,6 +134,16 @@ class WorkshopApp : Application() {
 
     suspend fun testX(): JSONObject = previews.withLock {
         worker.run(newId(), 1, networkPayload("test_connection", "https://x.com/")).result
+    }
+
+    fun recordProbeFailure(url: String, kind: String, error: Exception, fallback: String): Diagnostic {
+        val diagnostic = (error as? WorkshopException)?.diagnostic ?: Diagnostic(
+            if (kind == "probe_file") "probe" else "extract", error.javaClass.simpleName, failure(error, fallback),
+            visibleLink(url), repo.settings.value["proxyMode"] ?: "system"
+        )
+        repo.recordDiagnostic(diagnostic)
+        repo.recordProbe(url, visibleLink(url), kind, failure(error, fallback), diagnostic)
+        return diagnostic
     }
 
     fun importCookies(uri: Uri, domains: String): Int {
@@ -253,7 +267,8 @@ class WorkshopApp : Application() {
                 opts.put("input", checkNotNull(item.localPath))
                 EnqueueItem(item.title, "local", opts)
             } else {
-                opts.put("mediaId", item.mediaId).put("videoId", choice.video ?: JSONObject.NULL)
+                opts.put("mediaId", item.mediaId).put("audioOnly", choice.video == null)
+                    .put("videoId", choice.video ?: JSONObject.NULL)
                     .put("audioId", choice.audio ?: JSONObject.NULL)
                 EnqueueItem(item.title, "url", opts, source.selectedUrl)
             }

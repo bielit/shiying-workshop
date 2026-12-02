@@ -194,7 +194,9 @@ class MediaTaskService : Service() {
         val request = if (local) JSONObject().put("operation", "convert_local")
         else app.networkPayload(if (direct) "download_file" else "download_and_convert",
             app.secrets.get("url-" + job.id) ?: throw WorkshopException("原链接找不到了，请重新解析。"))
-        job.options.keys().forEach { key -> if (key != "fileDestination") request.put(key, job.options.get(key)) }
+        job.options.keys().forEach { key ->
+            if (key !in setOf("fileDestination", "audioOnly") && (!local || key != "filename")) request.put(key, job.options.get(key))
+        }
         if (!local && !direct) {
             val settings = app.repo.settings.value
             request.put("threads", downloadThreads(settings)).put("retries", downloadRetries(settings))
@@ -214,8 +216,9 @@ class MediaTaskService : Service() {
         if (!final.path.startsWith(File(root, job.id).canonicalPath + File.separator)) {
             throw WorkshopException("结果文件不在这项任务的目录里。")
         }
-        val name = if (direct) data.getString("filename") else job.title + "." + final.extension
-        val mime = if (direct) data.getString("mime") else MediaPublisher.mime(final.extension)
+        val name = if (direct) data.getString("filename") else
+            (if (local && job.options.has("filename")) job.title.substringBeforeLast('.', job.title) else job.title) + "." + final.extension
+        val mime = if (direct) data.getString("mime") else MediaPublisher.mime(final.extension, job.options.optBoolean("audioOnly"))
         return Output(final, name, mime,
             data.getLong("sizeBytes"), data.getString("sha256"), data.number("durationMs"))
     }

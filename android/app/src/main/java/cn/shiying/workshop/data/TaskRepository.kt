@@ -9,9 +9,11 @@ import cn.shiying.workshop.FINISHED_JOB_STATES
 import cn.shiying.workshop.ACTIVE_LOCAL_JOB_STATES
 import cn.shiying.workshop.OpenCategory
 import cn.shiying.workshop.PreviewMedia
+import cn.shiying.workshop.QueueSection
 import cn.shiying.workshop.SourceLink
 import cn.shiying.workshop.extractLinks
 import cn.shiying.workshop.newId
+import cn.shiying.workshop.redactSearchLink
 import cn.shiying.workshop.text
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,7 +29,7 @@ data class LocalAsset(val id: String, val owner: String, val uri: String, val na
 data class EnqueueItem(val title: String, val kind: String, val options: JSONObject, val url: String? = null,
     val id: String = newId())
 data class ParseHistory(val id: String, val title: String, val sourceUrl: String, val isX: Boolean,
-    val count: Int, val createdAt: Long)
+    val count: Int, val createdAt: Long, val kind: String, val state: String, val details: JSONObject)
 
 data class Submission(val id: String, val device: String, val fingerprint: String, val batchId: String?)
 
@@ -70,15 +72,46 @@ class TaskRepository(private val helper: TaskDb, private val secrets: SecretStor
         val snapshot = JSONArray(items.map { row ->
             JSONObject(row.details.toString()).apply { remove("covers") }
         })
-        transaction {
-            execSQL("INSERT INTO parse_history VALUES(?,?,?,?,?,?,?)",
-                arrayOf<Any>(newId(), items.first().title, source.selectedUrl, if (source.xPost) 1 else 0,
-                    items.size, snapshot.toString(), System.currentTimeMillis()))
-            execSQL("""DELETE FROM parse_history WHERE id IN
-                (SELECT id FROM parse_history ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 20)""")
+        saveParse(items.first().title, source.selectedUrl, source.xPost, items.size, snapshot, "probe_url", "completed")
+    }
+
+    @Synchronized
+    fun recordProbe(url: String, title: String, kind: String, error: String? = null, diagnostic: Diagnostic? = null) {
+        val details = JSONObject().put("message", error).put("debug", diagnostic?.toJson())
+        saveParse(title, url, false, if (error == null) 1 else 0, JSONArray(), kind,
+            if (error == null) "completed" else "failed", details)
+    }
+
+    private fun saveParse(title: String, url: String, isX: Boolean, count: Int, items: JSONArray,
+        kind: String, state: String, details: JSONObject = JSONObject()) {
+        val id = newId()
+        val privateLink = kind == "probe_file" || state == "failed"
+        if (privateLink) secrets.put("parse-$id", url)
+        val expired = mutableListOf<String>()
+        try {
+            transaction {
+                execSQL("""INSERT INTO parse_history(id,title,source_url,is_x,item_count,items_json,created_at,kind,state,details)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    arrayOf<Any>(id, title, if (privateLink) redactSearchLink(url) else url,
+                        if (isX) 1 else 0, count, items.toString(), System.currentTimeMillis(), kind, state, details.toString()))
+                rawQuery("""SELECT id FROM parse_history WHERE kind=?
+                    ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 20""", arrayOf(kind)).use { cursor ->
+                    while (cursor.moveToNext()) expired += cursor.getString(0)
+                }
+                expired.forEach { delete("parse_history", "id=?", arrayOf(it)) }
+            }
+        } catch (e: Exception) {
+            if (privateLink) secrets.clear("parse-$id")
+            throw e
         }
+        expired.forEach { secrets.clear("parse-$it") }
         refreshHistory()
     }
+
+    fun parseLink(record: ParseHistory): String =
+        runCatching { secrets.get("parse-${record.id}") }.getOrNull() ?: record.sourceUrl
+
+    fun jobLink(id: String): String? = runCatching { secrets.get("url-$id") }.getOrNull()
 
     @Synchronized
     fun parsedMedia(id: String): List<PreviewMedia> =
@@ -97,17 +130,18 @@ class TaskRepository(private val helper: TaskDb, private val secrets: SecretStor
 
     @Synchronized
     fun removeParse(id: String?) {
-        if (id == null) db.delete("parse_history", null, null)
-        else db.delete("parse_history", "id=?", arrayOf(id))
+        val records = mutableHistory.value.filter { id == null || it.id == id }
+        transaction { records.forEach { delete("parse_history", "id=?", arrayOf(it.id)) } }
+        records.forEach { secrets.clear("parse-${it.id}") }
         refreshHistory()
     }
 
     private fun refreshHistory() {
-        mutableHistory.value = db.rawQuery("""SELECT id,title,source_url,is_x,item_count,created_at
+        mutableHistory.value = db.rawQuery("""SELECT id,title,source_url,is_x,item_count,created_at,kind,state,details
             FROM parse_history ORDER BY created_at DESC, rowid DESC""", null).use { c ->
             buildList {
                 while (c.moveToNext()) add(ParseHistory(c.getString(0), c.getString(1), c.getString(2),
-                    c.getInt(3) != 0, c.getInt(4), c.getLong(5)))
+                    c.getInt(3) != 0, c.getInt(4), c.getLong(5), c.getString(6), c.getString(7), JSONObject(c.getString(8))))
             }
         }
     }
@@ -194,8 +228,9 @@ class TaskRepository(private val helper: TaskDb, private val secrets: SecretStor
     }
 
     @Synchronized
-    fun clearFinishedJobs(): Int {
+    fun clearFinishedJobs(section: QueueSection): Int {
         val finished = queryJobs("j.state IN (?,?,?)", FINISHED_JOB_STATES.toTypedArray(), "j.rowid")
+            .filter { QueueSection.forKind(it.kind) == section }
         deleteStopped(finished)
         return finished.size
     }

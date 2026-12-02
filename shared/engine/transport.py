@@ -113,11 +113,12 @@ def tls_bridge(outer):
 
 
 class Response:
-    def __init__(self, connection, response, url, sock):
+    def __init__(self, connection, response, url, sock, budget=None):
         self.connection, self.raw, self.url = connection, response, url
         self.headers, self.status = response.headers, response.status
         self.closed = False
         self.sock = sock
+        self.budget = budget
 
     def abort(self):
         # Wake a body read without contending for the response reader's lock.
@@ -128,7 +129,9 @@ class Response:
         return self.headers
 
     def read(self, size=None):
-        return self.raw.read(size)
+        if self.budget is None:
+            return self.raw.read(size)
+        return self.budget.read(self.raw, size, self.sock)
 
     def close(self):
         self.closed = True
@@ -142,9 +145,48 @@ class Response:
         self.close()
 
 
+class MetadataBudget:
+    def __init__(self, size, seconds):
+        self.remaining = size
+        self.deadline = time.monotonic() + seconds
+
+    def timeout(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise MediaError("NETWORK")
+        return remaining
+
+    def read(self, response, size, sock):
+        if sock is not None:
+            sock.settimeout(self.timeout())
+        # read1 keeps checking the elapsed budget even if the peer trickles bytes.
+        if size is not None and size >= 0:
+            data = bytearray()
+            while len(data) < size:
+                block = self._read(response, min(size - len(data), 65536), sock)
+                if not block:
+                    break
+                data.extend(block)
+            return bytes(data)
+        data = bytearray()
+        while block := self._read(response, 65536, sock):
+            data.extend(block)
+        return bytes(data)
+
+    def _read(self, response, size, sock):
+        seconds = self.timeout()
+        if sock is not None:
+            sock.settimeout(seconds)
+        data = response.read1(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise MediaError("DAMAGED")
+        return data
+
+
 class Transport:
     def __init__(self, mode="system", url=None, *, jar=None, resolver=None, timeout=15,
-                 allow_loopback=False, remote=False):
+                 allow_loopback=False, remote=False, allow_fake_ip=None):
         if mode not in ("manual","system","direct"):
             raise MediaError("PROXY")
         self.mode = mode
@@ -152,6 +194,8 @@ class Transport:
         self.jar = jar if jar is not None else CookieJar()
         self.resolver, self.timeout = resolver, timeout
         self.allow_loopback, self.remote = allow_loopback and not remote, remote
+        self.allow_fake_ip = not remote if allow_fake_ip is None else allow_fake_ip
+        self.metadata_budget = None
         self.trace = deque(maxlen=12)
         self.has_cookies = bool(len(self.jar))
         self._secrets = {cookie.value for cookie in self.jar if cookie.value}
@@ -162,6 +206,15 @@ class Transport:
         for value in (proxy.username, proxy.password):
             if value:
                 self._secrets.update((value, unquote(value)))
+
+    @contextlib.contextmanager
+    def bounded_metadata(self, size=8 * 1024**2, seconds=20):
+        previous = self.metadata_budget
+        self.metadata_budget = MetadataBudget(size, seconds)
+        try:
+            yield
+        finally:
+            self.metadata_budget = previous
 
     def redact_values(self):
         return self._secrets.copy() | {cookie.value for cookie in self.jar if cookie.value}
@@ -199,7 +252,7 @@ class Transport:
         if proxy and not self.remote and proxy_dns_name(host):
             target = host.encode("idna").decode("ascii")
         else:
-            target = addresses(url, self.allow_loopback, allow_fake_ip=not self.remote)[0]
+            target = addresses(url, self.allow_loopback, allow_fake_ip=self.allow_fake_ip)[0]
         port = u.port or (443 if u.scheme == "https" else 80)
         sock = socket.create_connection((proxy.hostname,proxy.port) if proxy else (target,port),timeout)
         auth = {}
@@ -256,7 +309,10 @@ class Transport:
             self.trace.append(entry)
             conn = None
             try:
-                conn, absolute, proxy_headers = self._connect(url,timeout or self.timeout,trace=entry)
+                limit = timeout or self.timeout
+                if self.metadata_budget:
+                    limit = min(limit, self.metadata_budget.timeout())
+                conn, absolute, proxy_headers = self._connect(url,limit,trace=entry)
                 req = Request(url,headers=headers)
                 self.jar.add_cookie_header(req)
                 outgoing = dict(req.header_items())
@@ -267,7 +323,7 @@ class Transport:
                     (u.path or "/")+("?" + u.query if u.query else ""))
                 conn.request(method,path,data,outgoing)
                 sock = conn.sock
-                res = Response(conn,conn.getresponse(),url,sock)
+                res = Response(conn,conn.getresponse(),url,sock,self.metadata_budget)
                 entry["status"] = res.status
                 self.jar.extract_cookies(res,req)
                 self._secrets.update(cookie.value for cookie in self.jar if cookie.value)
@@ -275,6 +331,8 @@ class Transport:
                     new = urljoin(url,res.headers["Location"])
                     res.close()
                     if parts(new).netloc != u.netloc or parts(new).scheme != u.scheme:
+                        if self.remote and data is not None and res.status in (307, 308):
+                            raise MediaError("DESTINATION")
                         headers = {k:v for k,v in headers.items() if k.lower() in ("range", "if-range")}
                     if res.status == 303 or (method == "POST" and res.status in (301,302)):
                         method, data = "GET", None

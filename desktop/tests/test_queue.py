@@ -10,9 +10,13 @@ from urllib.error import HTTPError
 
 from desktop.app.config import Settings
 from desktop.app.controller import Controller
+from desktop.app.daemon import ControlServer
+from desktop.app.engine_client import EngineClient
+from desktop.app.platform_runtime import Discovery
 from desktop.app.publish import publish
 from desktop.app.repository import ACTIVE, READY, Conflict, Repository
 from desktop.app.scheduler import Scheduler
+from desktop.app.service import EngineService
 from shared.engine.contracts import PRESETS
 from shared.engine.download import Control
 from shared.engine.errors import MediaError, describe
@@ -42,10 +46,27 @@ class QueueTests(unittest.TestCase):
         return self.repo.submit([(kind, "样本", "https://example.com/video")], {})["sourceIds"][0]
 
     def controller(self):
-        with patch("desktop.app.controller.Repository", return_value=self.repo), patch(
-            "desktop.app.controller.Scheduler", return_value=SimpleNamespace(wake=threading.Event())
-        ), patch("desktop.app.controller.Secrets", return_value=SimpleNamespace(read=lambda _: "")):
-            return Controller(Settings(self.path.with_suffix(".json")))
+        from PySide6.QtWidgets import QApplication
+
+        self.app = QApplication.instance() or QApplication([])
+        root = self.path.parent
+        service = EngineService(root, settings=Settings(self.path.with_suffix(".json")), repo=self.repo,
+                                secrets=(SimpleNamespace(read=lambda _: ""), lambda value, **_: value),
+                                host=HoldingWorker(), autostart=False)
+        self.addCleanup(service.close)
+        server = ControlServer(service)
+        self.addCleanup(server.server_close)
+        discovery = Discovery(root)
+        discovery.publish(server.identity)
+        self.addCleanup(discovery.remove, service.instance_id)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        controller = Controller(EngineClient(root))
+        self.addCleanup(controller.close)
+        controller.payload = service.payload
+        return controller
 
     def test_all_six_presets_accept_empty_advanced(self):
         controller = self.controller()
@@ -291,6 +312,9 @@ class QueueTests(unittest.TestCase):
             db.execute("""INSERT INTO assets SELECT id,job,kind,path,name,mime,size,duration,sha256,created,
                 status,category FROM previous_assets""")
             db.execute("DROP TABLE previous_assets")
+            for table in ("auto_assets", "auto_requests", "auto_runs", "auto_keys",
+                          "auto_security", "auto_login_limits", "auto_counts"):
+                db.execute("DROP TABLE " + table)
             db.execute("PRAGMA user_version=2")
         migrated = Repository(self.path)
         self.addCleanup(migrated.close)

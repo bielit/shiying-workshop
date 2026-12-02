@@ -18,6 +18,14 @@ function Invoke-NativeTool([string]$File, [string[]]$ArgsList) {
 }
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $workspace = (Resolve-Path -LiteralPath (Join-Path $project '..')).Path
+if ($Variant -eq 'Release' -and $Abi -ne 'arm64') {
+    throw '正式发布只支持 -Abi arm64。'
+}
+$product = Get-Content -LiteralPath (Join-Path $workspace 'version.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($product.version -isnot [string] -or $product.version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or
+    $product.versionCode -isnot [int] -or $product.versionCode -lt 1) {
+    throw 'version.json 中的 version 或 versionCode 无效。'
+}
 $local = Join-Path $project '.local'
 $vendor = Join-Path $local 'vendor'
 $keys = Join-Path $local 'keys'
@@ -115,34 +123,13 @@ if (!(Test-Path -LiteralPath $wheel -PathType Leaf)) {
     Copy-Item -LiteralPath $available[0].FullName -Destination $wheel
 }
 
-function New-SigningPassword {
-    $bytes = New-Object byte[] 30
-    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
-    return [Convert]::ToBase64String($bytes)
-}
-
 if ($Variant -eq 'Release') {
-    $store = Join-Path $keys 'shiying-release.jks'
     $props = Join-Path $keys 'release-signing.properties'
     $external = $env:SHIYING_STORE_FILE -and $env:SHIYING_STORE_PASSWORD -and
         $env:SHIYING_KEY_ALIAS -and $env:SHIYING_KEY_PASSWORD
     $gradleSigning = [Environment]::GetEnvironmentVariable('ORG_GRADLE_PROJECT_shiying.storeFile', 'Process')
-    if (!$external -and !$gradleSigning -and !(Test-Path -LiteralPath $props)) {
-        if (Test-Path -LiteralPath $store) { throw '已有本地发布密钥，但缺少签名配置。请恢复原有签名属性。' }
-        $env:SHIYING_NEW_STORE_PASSWORD = New-SigningPassword
-        $env:SHIYING_NEW_KEY_PASSWORD = New-SigningPassword
-        try {
-            $keytool = Join-Path $env:JAVA_HOME 'bin\keytool.exe'
-            $code = Invoke-NativeTool $keytool @('-genkeypair', '-keystore', $store, '-storetype', 'JKS', '-keyalg', 'RSA', '-keysize', '3072', '-validity', '10950', '-alias', 'shiying-release', '-dname', 'CN=Shiying Workshop', '-storepass:env', 'SHIYING_NEW_STORE_PASSWORD', '-keypass:env', 'SHIYING_NEW_KEY_PASSWORD')
-            if ($code -ne 0) { throw '生成本地发布签名失败。' }
-            $lines = @('storeFile=.local/keys/shiying-release.jks', 'keyAlias=shiying-release',
-                "storePassword=$env:SHIYING_NEW_STORE_PASSWORD", "keyPassword=$env:SHIYING_NEW_KEY_PASSWORD")
-            [IO.File]::WriteAllLines($props, $lines)
-        } finally {
-            [Environment]::SetEnvironmentVariable('SHIYING_NEW_STORE_PASSWORD', $null, 'Process')
-            [Environment]::SetEnvironmentVariable('SHIYING_NEW_KEY_PASSWORD', $null, 'Process')
-        }
+    if (!$external -and !$gradleSigning -and !(Test-Path -LiteralPath $props -PathType Leaf)) {
+        throw '缺少原发布签名配置，请恢复本地签名属性。'
     }
 }
 
@@ -157,9 +144,18 @@ try {
 $name = $Variant.ToLowerInvariant()
 $apk = Join-Path $project "app\build\outputs\apk\$name\app-$name.apk"
 if (!(Test-Path -LiteralPath $apk -PathType Leaf)) { throw "没有生成可安装的 APK：$apk" }
-if ($Variant -eq 'Release') {
-    $code = Invoke-NativeTool (Join-Path $env:ANDROID_HOME 'build-tools\36.1.0\apksigner.bat') @('verify', $apk)
-    if ($code -ne 0) { throw '发布包签名未通过校验。' }
+$badging = & (Join-Path $env:ANDROID_HOME 'build-tools\36.1.0\aapt.exe') dump badging $apk
+if ($LASTEXITCODE -ne 0) { throw '无法读取构建产物的 APK 信息。' }
+$package = [regex]::Match(($badging -join "`n"), "(?m)^package: name='[^']+' versionCode='([0-9]+)' versionName='([^']*)'")
+if (!$package.Success -or $package.Groups[1].Value -ne [string]$product.versionCode -or
+    $package.Groups[2].Value -cne $product.version) {
+    throw '构建产物的 APK 版本与 version.json 不一致。'
 }
+if ($Variant -eq 'Release') {
+    $code = Invoke-NativeTool 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+        (Join-Path $PSScriptRoot 'verify-apk.ps1'), '-Apk', $apk, '-Abi', $Abi)
+    if ($code -ne 0) { throw '发布包未通过校验。' }
+}
+Write-Host "版本：$($product.version)（$($product.versionCode)）"
 Write-Host "APK：$apk"
 Write-Host ('SHA-256：' + (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant())

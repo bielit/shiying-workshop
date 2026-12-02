@@ -1,12 +1,21 @@
 ﻿param(
-    [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\z')]
-    [string]$Version = '0.1.0'
+    [string]$Version
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Desktop = Split-Path -Parent $PSScriptRoot
 $Project = Split-Path -Parent $Desktop
+$VersionFile = Join-Path $Project 'version.json'
+$Product = Get-Content -LiteralPath $VersionFile -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($Product.version -isnot [string] -or $Product.version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or
+    $Product.versionCode -isnot [int] -or $Product.versionCode -lt 1) {
+    throw 'version.json 中的 version 或 versionCode 无效。'
+}
+if ($PSBoundParameters.ContainsKey('Version') -and $Version -cne $Product.version) {
+    throw '-Version 必须与 version.json 中的 version 一致。'
+}
+$Version = $Product.version
 $Local = Join-Path $Desktop '.local'
 $Venv = Join-Path $Local 'pack-venv'
 $Build = Join-Path $Local 'build-win'
@@ -14,6 +23,7 @@ $Dist = Join-Path $Local 'dist'
 $SourcePython = Join-Path $Desktop 'runtime\.venv\Scripts\python.exe'
 $Python = Join-Path $Venv 'Scripts\python.exe'
 $Name = '拾影工坊'
+$Launcher = '启动无界面引擎.cmd'
 $ArchiveName = "ShiyingWorkshop-v$Version.zip"
 $Archive = Join-Path $Dist $ArchiveName
 $Stage = Join-Path $Build ([guid]::NewGuid().ToString('N'))
@@ -27,7 +37,7 @@ function Invoke-Python([string]$Executable, [string[]]$Arguments) {
 }
 
 function Assert-Package([string]$Folder) {
-    $allowed = @("$Name.exe", '_internal', '使用指南.txt', 'LICENSE')
+    $allowed = @("$Name.exe", '_internal', $Launcher, '使用指南.txt', 'LICENSE')
     $top = @(Get-ChildItem -LiteralPath $Folder -Force)
     if ($top.Count -ne $allowed.Count -or @($top | Where-Object Name -notin $allowed).Count) {
         throw '压缩包顶层包含意外内容。'
@@ -37,7 +47,7 @@ function Assert-Package([string]$Folder) {
     while ($pending.Count) {
         foreach ($item in (Get-ChildItem -LiteralPath ($pending.Pop()) -Force)) {
             if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                $item.Name -match '^(data|secrets|downloads|__pycache__|[.]git|[.]env)$|cookies|queue[.]sqlite3|[.](jks|keystore|log|dpapi|sqlite3?|db|pfx|p12)$') {
+                $item.Name -match '^(data|secrets|downloads|__pycache__|[.]git|[.]env(?:[.].*)?)$|cookies|queue[.]sqlite3|[.](jks|keystore|log|dpapi|sqlite3?|db|pfx|p12)$') {
                 throw "压缩包包含运行数据、私有文件或重解析点：$($item.Name)"
             }
             if ($item.PSIsContainer) { $pending.Push($item.FullName) }
@@ -109,22 +119,28 @@ try {
     $buildArgs = @('-I', '-B', '-m', 'PyInstaller.utils.cliutils.makespec', '--onedir', '--noconsole', '--noupx',
         '--name', $Name, '--icon', $icon, '--paths', $Project,
         '--specpath', $Stage,
+        '--add-data', "$VersionFile;.",
         '--add-data', "$(Join-Path $Desktop 'app\ui\theme.qss');desktop/app/ui",
         '--add-data', "$(Join-Path $Desktop 'app\ui\theme_dark.qss');desktop/app/ui",
         '--add-data', "$icon;desktop/app/ui",
         '--add-data', "$(Join-Path $Desktop 'runtime\bin\ffmpeg.exe');bin",
         '--add-data', "$(Join-Path $Desktop 'runtime\bin\ffprobe.exe');bin",
         '--collect-data', 'certifi', '--collect-data', 'tzdata')
+    foreach ($asset in @('index.html', 'admin.css', 'admin.js')) {
+        $buildArgs += @('--add-data', "$(Join-Path $Desktop "app\web_admin\$asset");desktop/app/web_admin")
+    }
     foreach ($contract in @('manifest.json', 'presets.v1.json', 'errors.zh-CN.json',
             'events.v1.schema.json', 'job.v1.schema.json', 'lan-v1.openapi.json')) {
         $buildArgs += @('--add-data', "$(Join-Path $Project "shared\contracts\$contract");shared/contracts")
     }
-    foreach ($package in @('shared.engine', 'yt_dlp.extractor', 'uvicorn', 'desktop.app.lan', 'desktop.app.platform_win')) {
+    foreach ($package in @('shared.engine', 'yt_dlp.extractor', 'uvicorn', 'desktop.app.automation',
+            'desktop.app.lan', 'desktop.app.platform_win')) {
         $buildArgs += @('--collect-submodules', $package)
     }
     foreach ($module in @('anyio._backends._asyncio', 'httpx', 'socksio', 'PIL.Image', 'qrcode.image.pil',
             'fastapi', 'starlette', 'pydantic', 'uvicorn.logging', 'uvicorn.loops.auto',
-            'uvicorn.protocols.http.auto', 'uvicorn.lifespan.on')) {
+            'uvicorn.protocols.http.auto', 'uvicorn.lifespan.on', 'desktop.app.service', 'desktop.app.daemon',
+            'desktop.app.engine_client', 'desktop.app.platform_runtime', 'PySide6.QtSvg')) {
         $buildArgs += @('--hidden-import', $module)
     }
     foreach ($module in @(
@@ -153,8 +169,15 @@ try {
     Invoke-Python $Python @('-I', '-B', '-m', 'PyInstaller', '--distpath', $Stage,
         '--workpath', (Join-Path $Stage 'work'), $spec)
 
-    Remove-ExtraQtFiles (Join-Path $Internal 'PySide6')
-    Copy-Item -LiteralPath @((Join-Path $Project '使用指南.txt'), (Join-Path $Project 'LICENSE')) -Destination $Output
+    $Qt = Join-Path $Internal 'PySide6'
+    Remove-ExtraQtFiles $Qt
+    foreach ($asset in @('QtSvg.pyd', 'Qt6Svg.dll')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Qt $asset) -PathType Leaf)) {
+            throw "Qt 矢量图标运行组件缺失：$asset"
+        }
+    }
+    Copy-Item -LiteralPath @((Join-Path $PSScriptRoot $Launcher), (Join-Path $Project '使用指南.txt'),
+        (Join-Path $Project 'LICENSE')) -Destination $Output
     Assert-Package $Output
 
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem

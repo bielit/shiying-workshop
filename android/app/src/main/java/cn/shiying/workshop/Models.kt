@@ -2,6 +2,7 @@ package cn.shiying.workshop
 
 import org.json.JSONArray
 import org.json.JSONObject
+import cn.shiying.workshop.data.LocalAsset
 import java.net.URI
 import java.util.Locale
 import java.util.UUID
@@ -100,11 +101,139 @@ data class PreviewMedia(
     val mediaId get() = details.optString("id")
     val videoId get() = details.text("defaultVideo")
     val audioId get() = details.text("defaultAudio")
+    val sourceExt get() = details.text("sourceExt")?.lowercase(Locale.ROOT)
+
+    fun originalFormat(choice: TrackChoice): OriginalFormat {
+        val video = details.items("qualities").firstOrNull { it.text("id") == choice.video }
+        val audio = details.items("audioTracks").firstOrNull { it.text("id") == choice.audio }
+        val primary = video ?: audio
+        val trackExt = primary?.text("ext")
+        val extension = trackExt ?: sourceExt.takeIf {
+            (choice.video ?: choice.audio) == (videoId ?: audioId)
+        }
+        val sameStream = video != null && choice.video == choice.audio
+        return OriginalFormat(extension?.lowercase(Locale.ROOT), video?.text("vcodec"),
+            audio?.text("acodec") ?: video?.text("acodec")?.takeIf { sameStream },
+            choice.video != null, choice.audio != null, choice.video != null && choice.audio != null && !sameStream,
+            audio?.text("ext")?.lowercase(Locale.ROOT))
+    }
 }
 
 data class TrackChoice(val video: String?, val audio: String?)
 
+internal fun codecFamily(raw: String?): String? {
+    val normalized = raw?.lowercase(Locale.ROOT) ?: return null
+    if (normalized == "mp4a.69" || normalized == "mp4a.6b") return "mp3"
+    return when (val prefix = normalized.substringBefore('.')) {
+        "none", "unknown", "" -> null
+        "avc1", "avc3" -> "h264"
+        "hev1", "hvc1" -> "hevc"
+        "vp09" -> "vp9"
+        "vp08" -> "vp8"
+        "av01" -> "av1"
+        "mp4a" -> "aac"
+        else -> prefix
+    }
+}
+
+internal fun codecLabel(raw: String?): String = when (val codec = codecFamily(raw)) {
+    "h264" -> "H.264"
+    "hevc" -> "H.265"
+    "opus" -> "Opus"
+    "vorbis" -> "Vorbis"
+    null -> "编码未知"
+    else -> codec.uppercase(Locale.ROOT)
+}
+
+data class OriginalFormat(val extension: String?, val videoCodec: String?, val audioCodec: String?,
+    val hasVideo: Boolean, val hasAudio: Boolean, val separate: Boolean = false, val audioExtension: String? = null) {
+    val sourceLabel: String get() = listOfNotNull(
+        extension?.let { ".$it" } ?: "原后缀未知",
+        listOfNotNull(codecLabel(videoCodec).takeIf { hasVideo }, codecLabel(audioCodec).takeIf { hasAudio })
+            .joinToString(" / ").takeIf { it.isNotEmpty() }
+    ).joinToString(" · ")
+
+    // Mirrors the shared source-copy muxer choice when extractor metadata is available.
+    val outputExtension: String? get() {
+        val video = codecFamily(videoCodec)
+        val audio = codecFamily(audioCodec)
+        val webmAudio = !hasAudio || audio in setOf("vorbis", "opus")
+        if (extension == "webm" && (!hasVideo || video in setOf("vp8", "vp9", "av1")) && webmAudio) return "webm"
+        if (hasVideo) {
+            if (extension == "mkv") return "mkv"
+            val mp4Audio = !hasAudio || audio in setOf("aac", "mp3", "alac")
+            if (extension in setOf("mp4", "m4v", "mov")) {
+                if (!separate || (video in setOf("h264", "hevc", "av1", "mpeg4") && mp4Audio)) return extension
+            }
+            if (!separate && extension in setOf("avi", "ts", "gif", "ogg")) return extension
+            if (video == null || (hasAudio && audio == null)) return null
+            if (extension == null && video == "h264" && (!hasAudio || audio == "aac")) return "mp4"
+            return "mkv"
+        }
+        if (!hasAudio) return null
+        if (extension in setOf("m4a", "mov", "mp4", "mka", "mp3", "aac", "wav", "flac", "ogg", "opus", "aiff", "aif")) {
+            return extension
+        }
+        return when (audio) { null -> null; "aac" -> "m4a"; else -> "mka" }
+    }
+
+    val compatibility: String get() = when {
+        outputExtension == null -> "保存时会检查轨道并确定后缀。"
+        outputExtension == "mp4" && codecFamily(videoCodec) == "h264" &&
+            (!hasAudio || codecFamily(audioCodec) == "aac") -> "大多数手机和播放器都能打开。"
+        outputExtension in setOf("m4a", "mp3") -> "大多数音乐播放器都能打开。"
+        !hasVideo -> "若播放器打不开，可选 MP3 或 M4A。"
+        else -> "若播放器打不开，可选通用高清 MP4。"
+    }
+}
+
+enum class QueueSection(val label: String) {
+    Downloads("下载与转换"), Parses("解析记录");
+
+    companion object {
+        fun forKind(kind: String) = if (kind in setOf("parse", "extract", "probe_url", "probe_file")) Parses else Downloads
+    }
+}
+
+internal fun matchesSearch(query: String, vararg fields: String?): Boolean =
+    query.isBlank() || query.trim().split(searchWords).all { word ->
+        fields.any { it?.contains(word, ignoreCase = true) == true }
+    }
+
+private val searchWords = Regex("\\s+")
+internal fun redactSearchLink(url: String): String = url.substringBefore('?').substringBefore('#')
+
+enum class LibrarySort(val label: String) {
+    Newest("最新保存"), Oldest("最早保存"), Largest("文件从大到小"), Smallest("文件从小到大"), Name("名称 A→Z");
+
+    fun apply(assets: List<LocalAsset>): List<LocalAsset> {
+        val newest = compareByDescending<LocalAsset> { it.created }
+        val order = when (this) {
+            Newest -> newest
+            Oldest -> compareBy { it.created }
+            Largest -> compareByDescending<LocalAsset> { it.size }.then(newest)
+            Smallest -> compareBy<LocalAsset> { it.size }.then(newest)
+            Name -> compareBy<LocalAsset> { it.name.lowercase(Locale.ROOT) }.then(newest)
+        }
+        return assets.sortedWith(order.thenBy { it.id })
+    }
+}
+
 data class Preset(val id: String, val name: String, val description: String, val specs: List<ParameterSpec>)
+
+internal fun Preset.readAdvanced(fields: Map<String, String>): Map<String, Long> {
+    val values = specs.mapNotNull { spec ->
+        fields[spec.key]?.takeIf { it.isNotBlank() }?.let { spec.key to spec.read(it) }
+    }.toMap()
+    if ("endMs" in values && "durationMs" in values) {
+        throw WorkshopException("结束时间和片段时长只能填一个。")
+    }
+    if (values["endMs"]?.let { it <= (values["startMs"] ?: 0L) } == true) {
+        throw WorkshopException("结束时间要晚于开始时间。")
+    }
+    return values
+}
+
 data class ParameterSpec(val key: String, val title: String, val min: Long, val max: Long?, val default: Long?) {
     fun read(raw: String): Long {
         val number = raw.trim().toLongOrNull()
@@ -124,10 +253,17 @@ fun loadPresets(document: JSONObject): List<Preset> {
             val key = advanced.getString(it)
             val base = specs.getJSONObject(key)
             val limit = p.getJSONObject("limits").optJSONObject(key)
-            ParameterSpec(key, base.getString("title"), limit?.number("minimum") ?: base.getLong("minimum"),
+            val title = if (key == "fps") "帧率 (FPS)" else base.getString("title")
+            ParameterSpec(key, title, limit?.number("minimum") ?: base.getLong("minimum"),
                 limit?.number("maximum") ?: base.number("maximum"), p.getJSONObject("defaults").number(key))
         }
-        Preset(p.getString("id"), p.getString("name"), p.getString("description"), fields)
+        val id = p.getString("id")
+        val description = when (id) {
+            "mp4_hd" -> "兼容的轨道直接保留，默认最高 1080p、60 FPS。"
+            "source_copy" -> "保留所选轨道的原始编码，按轨道选择兼容的保存后缀。"
+            else -> p.getString("description")
+        }
+        Preset(id, p.getString("name"), description, fields)
     }
 }
 

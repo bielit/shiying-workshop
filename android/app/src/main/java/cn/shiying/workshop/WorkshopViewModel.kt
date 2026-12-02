@@ -3,11 +3,13 @@ package cn.shiying.workshop
 import android.app.Application
 import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import cn.shiying.workshop.data.EnqueueItem
 import cn.shiying.workshop.data.LocalJob
+import cn.shiying.workshop.data.ParseHistory
 import cn.shiying.workshop.engine.ProxySettings
 import cn.shiying.workshop.lan.PairOffer
 import cn.shiying.workshop.lan.RemoteAsset
@@ -21,13 +23,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 
 enum class Page(val label: String) {
-    Home("首页"), Queue("队列"), Library("成品"), Settings("设置"), Preview("选择要保存的内容")
+    Home("首页"), Convert("转换"), Queue("队列"), Library("成品"), Settings("设置"), Preview("选择要保存的内容")
 }
 
 class WorkshopViewModel(application: Application) : AndroidViewModel(application) {
@@ -55,6 +60,21 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         private set
     val recentDiagnostic = app.repo.recentDiagnostic
     val history = app.repo.history
+    var queueSection by mutableStateOf(QueueSection.Downloads)
+    var librarySection by mutableStateOf("media")
+    var librarySearch by mutableStateOf("")
+    var libraryTarget by mutableStateOf<String?>(null)
+        private set
+    var libraryJump by mutableStateOf(0)
+        private set
+    var convertInputs by mutableStateOf(emptyList<ConvertInput>())
+        private set
+    var inspectingMedia by mutableStateOf(false)
+        private set
+    var conversionPreset by mutableStateOf("mp4_hd")
+    val conversionFields = mutableStateMapOf<String, String>()
+    var conversionEdit by mutableStateOf(false)
+    var conversionEndByTime by mutableStateOf(false)
     var startQueue by mutableStateOf(false)
     var parserVersion by mutableStateOf<String?>(null)
         private set
@@ -73,6 +93,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     var assetsLoaded by mutableStateOf(false)
         private set
     private var previewJob: Job? = null
+    private var parseGeneration = 0
     private var remoteEpoch by mutableStateOf(0)
     private var assetDevice: String? = null
 
@@ -124,7 +145,20 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         closeFilePreview()
         homeError = null
         homeDiagnostic = null
-        run("暂时没能检查这个直链，请检查网络或原链接。", { app.probeFile(url) }) {
+        val fallback = "暂时没能检查这个直链，请检查网络或原链接。"
+        run(fallback, {
+            try {
+                app.probeFile(url).also { app.repo.recordProbe(url, it.filename, "probe_file") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val diagnostic = app.recordProbeFailure(url, "probe_file", e, fallback)
+                throw WorkshopException(app.failure(e, fallback), diagnostic = diagnostic, cause = e)
+            }
+        }, onError = { e ->
+            homeError = app.failure(e, fallback)
+            homeDiagnostic = (e as? WorkshopException)?.diagnostic
+        }) {
             filePreview = it
             page = Page.Home
         }
@@ -142,11 +176,15 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             closeFilePreview()
             input = ""
             startQueue = true
+            queueSection = QueueSection.Downloads
             page = Page.Queue
         }
 
     fun fileSettings(vararg values: Pair<String, String>) =
         run("保存下载设置失败，请重试。", { app.repo.settings(values.toMap()) }) { }
+
+    fun setAppearance(mode: String) =
+        run("没能保存主题，请重试。", { app.repo.settings(mapOf("appearance" to mode)) }) { }
 
     fun removeFileHistory(id: String) =
         run("没能移除下载记录，请重试。", { app.repo.removeFileHistory(id) }) { }
@@ -161,18 +199,19 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun parse(override: List<SourceLink>? = null) {
+        if (busy && previewJob?.isActive != true) return
+        val generation = ++parseGeneration
+        previewJob?.cancel()
         closeFilePreview()
+        clearHomeError()
         val sources = override ?: extractLinks(input)
         if (sources.isEmpty()) {
+            busy = false
             homeError = "没找到网页链接，请粘贴完整的网址。"
             homeDiagnostic = null
             return
         }
-        if (busy && previewJob?.isActive != true) return
-        previewJob?.cancel()
         busy = true
-        homeError = null
-        homeDiagnostic = null
         previewJob = scope.launch {
             val rows = mutableListOf<PreviewMedia>()
             val issues = mutableListOf<String>()
@@ -187,74 +226,173 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
                             throw e
                         } catch (e: Exception) {
                             val host = visibleLink(source.url)
-                            val failure = app.failure(e, "暂时没能解析，请检查网络或链接。")
+                            val fallback = "暂时没能解析，请检查网络或链接。"
+                            val failure = app.failure(e, fallback)
                             issues += "$host：$failure"
-                            val details = (e as? WorkshopException)?.diagnostic ?: Diagnostic(
-                                "extract", e.javaClass.simpleName, failure, host,
-                                app.repo.settings.value["proxyMode"] ?: "system"
-                            )
-                            diagnostic = details
-                            app.repo.recordDiagnostic(details)
+                            diagnostic = app.recordProbeFailure(source.selectedUrl, "probe_url", e, fallback)
                         }
                     }
                 }
+                if (generation != parseGeneration) return@launch
                 if (rows.isEmpty()) {
                     homeError = issues.joinToString("\n").ifBlank { "没找到能保存的视频或音频。" }
                     homeDiagnostic = diagnostic
                     page = Page.Home
                 } else {
-                    preview = rows
-                    previewWarnings = issues
-                    page = Page.Preview
+                    showPreview(rows, issues)
                 }
-            } finally { busy = false }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation == parseGeneration) {
+                    homeError = app.failure(e, "暂时没能解析，请稍后重试。")
+                    homeDiagnostic = (e as? WorkshopException)?.diagnostic
+                    page = Page.Home
+                }
+            } finally {
+                if (generation == parseGeneration) busy = false
+            }
         }
     }
 
-    fun reopenParse(id: String) = run("这条解析记录暂时打不开。", { app.repo.parsedMedia(id) }) { rows ->
-        if (rows.isEmpty()) {
-            message = "这条解析记录已移除。"
+    private fun clearHomeError() {
+        homeError = null
+        homeDiagnostic = null
+    }
+
+    private fun showPreview(rows: List<PreviewMedia>, warnings: List<String> = emptyList()) {
+        clearHomeError()
+        preview = rows
+        previewWarnings = warnings
+        page = Page.Preview
+    }
+
+    fun reopenParse(record: ParseHistory) {
+        if (busy) return
+        clearHomeError()
+        closeFilePreview()
+        if (record.kind == "probe_url" && record.state == "completed") {
+            run("这条解析记录暂时打不开。", { app.repo.parsedMedia(record.id) }) { rows ->
+                if (rows.isEmpty()) message = "这条解析记录已移除。"
+                else showPreview(rows)
+            }
         } else {
-            preview = rows
-            previewWarnings = emptyList()
-            page = Page.Preview
+            run("这条记录暂时打不开。", { app.repo.parseLink(record) }) { url ->
+                input = url
+                page = Page.Home
+                if (record.kind == "probe_file") probeFile(url) else parse()
+            }
         }
     }
 
     fun removeParse(id: String? = null) =
         run("没能移除历史解析，请重试。", { app.repo.removeParse(id) }) { }
 
-    fun importMedia(uris: List<Uri>, keepPermission: Boolean) = run("选中的文件暂时打不开，请换一个文件试试。", {
-        val rows = mutableListOf<PreviewMedia>()
-        val issues = mutableListOf<String>()
-        for (uri in uris.distinct()) {
+    fun importMedia(uris: List<Uri>, knownName: String? = null) {
+        if (inspectingMedia || busy || uris.isEmpty()) return
+        page = Page.Convert
+        inspectingMedia = true
+        scope.launch {
             try {
-                val (name, file) = app.publisher.stage(uri, keepPermission)
-                rows += PreviewMedia(newId(), name, localPath = file.path)
-            } catch (e: Exception) {
-                issues += app.failure(e, "有一个文件没能复制，可以重新选择。")
+                for (uri in uris.distinct()) {
+                    val row = withContext(Dispatchers.IO) { inspectInput(uri, knownName) }
+                    convertInputs = convertInputs + row
+                }
+            } finally {
+                inspectingMedia = false
             }
         }
-        if (rows.isEmpty()) throw WorkshopException(issues.firstOrNull() ?: "没有选中文件。")
-        rows to issues
-    }) { (rows, issues) ->
-        preview = rows
-        previewWarnings = issues
-        page = Page.Preview
+    }
+
+    private suspend fun inspectInput(uri: Uri, knownName: String?): ConvertInput {
+        val context = currentCoroutineContext()
+        var name = knownName ?: "本机文件"
+        var staged: File? = null
+        var size: Long? = null
+        try {
+            if (knownName == null) name = app.publisher.inputName(uri)
+            val file = app.publisher.stage(uri, name) { context.ensureActive() }
+            staged = file
+            size = file.length()
+            val info = inspectLocalMedia(app.installer, file, name)
+            if (info.kind == LocalMediaKind.Unsupported) {
+                app.publisher.discardInput(file.path)
+                return ConvertInput(newId(), name, size, null, info)
+            }
+            val extension = info.format?.extension
+            if (extension != null && extension != file.extension) {
+                val renamed = File(file.parentFile, file.nameWithoutExtension + "." + extension)
+                if (!file.renameTo(renamed)) throw WorkshopException("无法整理临时文件，请重新选择。")
+                staged = renamed
+            }
+            return ConvertInput(newId(), name, size, staged, info)
+        } catch (e: CancellationException) {
+            app.publisher.discardInput(staged?.path)
+            throw e
+        } catch (e: Exception) {
+            app.publisher.discardInput(staged?.path)
+            return ConvertInput(newId(), name, size, null, LocalMediaInfo(LocalMediaKind.Unsupported,
+                reason = app.failure(e, "打不开这个文件，请检查读取权限或文件是否损坏。")))
+        }
+    }
+
+    fun setConvertSelection(id: String, selected: Boolean) {
+        convertInputs = convertInputs.map {
+            if (it.id == id && it.info.kind != LocalMediaKind.Unsupported) it.copy(selected = selected) else it
+        }
+    }
+
+    fun setConvertPreset(id: String?, preset: String) {
+        convertInputs = convertInputs.map {
+            val target = if (id == null) it.info.kind == LocalMediaKind.Video else it.id == id
+            if (target && it.preset != preset && it.info.allows(preset)) it.copy(preset = preset, advanced = emptyMap()) else it
+        }
+    }
+
+    fun setConvertField(id: String, field: String, value: String?) {
+        convertInputs = convertInputs.map { input ->
+            if (input.id != id) input
+            else input.copy(advanced = if (value == null) input.advanced - field else input.advanced + (field to value))
+        }
+    }
+
+    fun removeConvertInputs(id: String? = null) {
+        if (busy) return
+        val removed = convertInputs.filter { if (id == null) it.info.kind == LocalMediaKind.Unsupported else it.id == id }
+        convertInputs = convertInputs - removed.toSet()
+        scope.launch(Dispatchers.IO) { removed.forEach { app.publisher.discardInput(it.file?.path) } }
+    }
+
+    fun enqueueConversion() {
+        if (inspectingMedia) return
+        val selected = convertInputs.filter { it.selected && it.info.allows(it.preset) }
+        if (selected.isEmpty()) return
+        run("转换任务未能加入队列，请重试。", {
+            app.repo.enqueue(selected.map { row ->
+                val preset = app.presets.first { it.id == row.preset }
+                val advanced = try {
+                    preset.readAdvanced(row.advanced)
+                } catch (e: WorkshopException) {
+                    throw WorkshopException("${row.name}：${e.message}")
+                }
+                val options = JSONObject().put("input", checkNotNull(row.file).path).put("filename", row.name)
+                    .put("presetId", row.preset).put("advanced", JSONObject(advanced))
+                    .put("audioOnly", row.info.kind == LocalMediaKind.Audio)
+                EnqueueItem(row.name, "local", options)
+            })
+        }) {
+            convertInputs = convertInputs - selected.toSet()
+            queueSection = QueueSection.Downloads
+            page = Page.Queue
+            startQueue = true
+            message = "已添加 ${selected.size} 项转换任务。"
+        }
     }
 
     fun enqueue(media: List<Pair<PreviewMedia, TrackChoice>>, preset: Preset,
         fields: Map<String, String>, computer: Boolean) = run("添加任务失败，请重试。", {
         if (media.isEmpty()) throw WorkshopException("请至少勾选一项。")
-        val advanced = preset.specs.mapNotNull { spec ->
-            fields[spec.key]?.takeIf { it.isNotBlank() }?.let { spec.key to spec.read(it) }
-        }.toMap()
-        if ("endMs" in advanced && "durationMs" in advanced) {
-            throw WorkshopException("结束时间和片段时长只能填一个。")
-        }
-        if (advanced["endMs"]?.let { it <= (advanced["startMs"] ?: 0L) } == true) {
-            throw WorkshopException("结束时间要晚于开始时间。")
-        }
+        val advanced = preset.readAdvanced(fields)
         if (computer) {
             val chosen = media.groupBy { it.first.source }
             val all = preview.groupBy { it.source }
@@ -289,6 +427,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             app.enqueueLocal(media, preset.id, details)
         }
     }) {
+        queueSection = QueueSection.Downloads
         page = Page.Queue
         if (computer) remoteEpoch++ else startQueue = true
         message = if (computer) "已交给电脑处理。" else "已加入手机队列。"
@@ -312,9 +451,28 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             if (waiting) stopActive()
         }
 
-    fun clearFinishedJobs() = run("已结束任务未能清理，请重试。", { app.repo.clearFinishedJobs() }) {
-        if (it > 0) message = "已清理 $it 项任务，已保存的文件会保留。"
+    fun clearFinishedJobs(section: QueueSection) = run("已结束任务未能清理，请重试。", {
+        val removed = app.repo.clearFinishedJobs(section)
+        if (section == QueueSection.Parses) {
+            val count = history.value.size
+            app.repo.removeParse(null)
+            removed + count
+        } else removed
+    }) {
+        if (it > 0) message = "已清理 $it 条记录。"
     }
+
+    fun showSavedAsset(job: LocalJob) {
+        val owner = job.options.text("owner") ?: job.id
+        val saved = app.repo.assets.value.firstOrNull { it.owner == owner } ?: return
+        librarySection = saved.category
+        librarySearch = ""
+        libraryTarget = saved.id
+        libraryJump++
+        page = Page.Library
+    }
+
+    fun consumeLibraryTarget() { libraryTarget = null }
 
     fun setOpenMode(mode: String) =
         run("默认打开方式未能保存，请重试。", { app.repo.settings(mapOf("openMode" to mode)) }) {}
@@ -470,21 +628,23 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             }
         }
 
-    private fun <T> run(fallback: String, work: suspend () -> T, success: (T) -> Unit) {
+    private fun <T> run(fallback: String, work: suspend () -> T, onError: ((Exception) -> Unit)? = null,
+        success: (T) -> Unit) {
         if (busy) return
         busy = true
         scope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) { app.ready.await(); work() }
-                success(result)
+            val result = try {
+                withContext(Dispatchers.IO) { app.ready.await(); work() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                message = app.failure(e, fallback)
+                if (onError == null) message = app.failure(e, fallback) else onError(e)
                 remoteEpoch++
+                return@launch
             } finally {
                 busy = false
             }
+            success(result)
         }
     }
 

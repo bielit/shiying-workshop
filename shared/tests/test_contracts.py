@@ -6,6 +6,7 @@ import unittest
 import uuid
 
 from shared.engine.contracts import ERRORS, PRESETS, read
+from shared.engine.extract import catalog
 from shared.engine.ipc import RULES, validate
 from shared.engine.errors import MediaError, describe
 from urllib.error import HTTPError
@@ -43,6 +44,31 @@ class Contracts(unittest.TestCase):
             self.assertNotIn("secret",str(err))
             if status==429:
                 self.assertEqual(err["retryAfter"],"12")
+
+    def test_metadata_accepts_optional_extensions_and_codecs(self):
+        items, _ = catalog({"id": "source", "formats": [
+            {"format_id": "high", "url": "https://example.org/video", "ext": "webm",
+             "vcodec": "vp9", "acodec": "none"},
+            {"format_id": "sound", "url": "https://example.org/sound", "ext": "m4a",
+             "vcodec": "none", "acodec": "aac"},
+        ]})
+        item, = items
+        self.assertEqual(item["sourceExt"], "webm")
+        self.assertEqual(item["qualities"][0]["acodec"], "none")
+        self.assertEqual(item["audioTracks"][0]["acodec"], "aac")
+        rule = read("job.v1.schema.json")["$defs"]["preview"]
+        self.assertEqual(RULES["metadata"]["properties"]["payload"]["properties"]["items"]["items"]["$ref"],
+                         "job.v1.schema.json#/$defs/preview")
+        # The worker's validator supports single types. Omit optional union-typed metadata in this check.
+        item.pop("author")
+        item["qualities"][0].pop("estimatedBytes")
+        validate(item, rule)
+        item.pop("sourceExt")
+        for key in ("qualities", "audioTracks"):
+            for track in item[key]:
+                for field in ("ext", "vcodec", "acodec"):
+                    track.pop(field, None)
+        validate(item, rule)
 
     def test_worker_jsonl(self):
         job = str(uuid.uuid4())

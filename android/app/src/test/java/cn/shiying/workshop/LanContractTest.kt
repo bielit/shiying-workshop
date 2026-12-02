@@ -51,7 +51,7 @@ class LanContractTest {
             advanced = linkedMapOf("fps" to 24L, "maxHeight" to 720L))
         val first = SubmissionEnvelope.create(request)
         val body = JSONObject(first.body)
-        assertEquals(setOf("urls", "presetId", "quality", "audio", "cover", "advanced"), body.keySet())
+        assertEquals(setOf("urls", "presetId", "quality", "audio", "cover", "advanced"), body.keys().asSequence().toSet())
         assertEquals("https://x.com/i/web/status/123", body.getJSONArray("urls").getString(0))
         assertEquals(720L, body.getJSONObject("advanced").getLong("maxHeight"))
         assertTrue(isUuid(first.key))

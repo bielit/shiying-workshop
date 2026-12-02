@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 from copy import deepcopy
 from pathlib import Path
 from threading import RLock
@@ -7,18 +8,18 @@ from threading import RLock
 from shared.engine.download import FILE_GROUPS, file_extension
 from shared.engine.runtime_paths import APP_DIR, FROZEN, SOURCE_ROOT, bundled
 
+from .automation.rules import settings_values
+from .repository import Conflict
+
 DESKTOP = APP_DIR
 ROOT = APP_DIR if FROZEN else SOURCE_ROOT
-DATA = DESKTOP / "data"
-FFMPEG = bundled("bin/ffmpeg.exe" if FROZEN else "desktop/runtime/bin/ffmpeg.exe")
-FFPROBE = bundled("bin/ffprobe.exe" if FROZEN else "desktop/runtime/bin/ffprobe.exe")
-SETTINGS = DATA / "settings.json"
-DEFAULTS = {"destination": str(DATA / "downloads"), "proxyMode": "system",
+DEFAULTS = {"proxyMode": "system",
             "proxyAddress": "", "lanHost": "", "lanPort": 8765, "themeMode": "system",
             "openMode": "system", "openApps": {"video": "", "audio": "", "file": ""},
             "downloadThreads": 8, "downloadRetries": 5, "autoSortBySuffix": True,
             "savedPathId": "default",
-            "savedPaths": [{"id": "default", "name": "默认下载目录", "path": str(DATA / "downloads")}],
+            "savedPaths": [{"id": "default", "name": "默认下载目录", "path": ""}],
+            "closeMode": "ask",
             "suffixRules": [
                 {"id": str(index), "name": name, "extensions": extensions.split(),
                  "targetPath": "", "subfolder": name}
@@ -29,6 +30,32 @@ DEFAULTS = {"destination": str(DATA / "downloads"), "proxyMode": "system",
 
 THEME_MODES = {"system": "跟随系统", "dark": "深色模式", "light": "浅色模式"}
 OPEN_MODES = {"system": "跟随系统默认应用", "ask": "每次打开时选择方式", "custom": "使用下方指定程序"}
+CLOSE_MODES = {"ask": "每次询问", "background": "关闭窗口并保留后台引擎", "stop": "退出并停止后台引擎"}
+
+
+def data_dir(override=None):
+    return Path(override or os.environ.get("SHIYING_DATA_DIR") or DESKTOP / "data").expanduser().resolve()
+
+
+def media_tool(name):
+    if os.name == "nt":
+        return bundled(f"bin/{name}.exe" if FROZEN else f"desktop/runtime/bin/{name}.exe")
+    configured = os.environ.get("SHIYING_" + name.upper())
+    if configured:
+        binary = Path(configured)
+        if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+            raise ValueError(f"{name} 需指向可执行文件的绝对路径")
+        return binary.resolve()
+    return Path(shutil.which(name) or name)
+
+
+def __getattr__(name):
+    # The offline acceptance script also uses these resource names.
+    if name == "DATA":
+        return data_dir()
+    if name in ("FFMPEG", "FFPROBE"):
+        return media_tool(name.lower())
+    raise AttributeError(name)
 
 
 def windows_dark_theme():
@@ -41,29 +68,7 @@ def windows_dark_theme():
         return None
 
 
-class Settings:
-    def __init__(self, path=SETTINGS):
-        self.path = path
-        self.lock = RLock()
-        self.data = deepcopy(DEFAULTS)
-        persisted = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
-        self.data.update(persisted)
-        if not path.is_file() or "savedPaths" not in persisted:
-            self.data["savedPaths"][0]["path"] = self.data["destination"]
-        for key, low, high in (("downloadThreads", 1, 16), ("downloadRetries", 0, 10)):
-            value = self.data[key]
-            if type(value) is not int or not low <= value <= high:
-                self.data[key] = DEFAULTS[key]
-        if self.data["themeMode"] not in THEME_MODES:
-            self.data["themeMode"] = "system"
-        if not isinstance(self.data["openMode"], str) or self.data["openMode"] not in OPEN_MODES:
-            self.data["openMode"] = "system"
-        apps = self.data["openApps"]
-        apps = apps if isinstance(apps, dict) else {}
-        self.data["openApps"] = {
-            key: value if isinstance(value := apps.get(key), str) else "" for key in DEFAULTS["openApps"]
-        }
-
+class SettingValues:
     def get(self, key):
         with self.lock:
             return self.data[key]
@@ -94,6 +99,47 @@ class Settings:
     def resolve_file_destination(self, filename, override_path=None):
         return self.file_destination(filename, override_path)[1]
 
+
+class Settings(SettingValues):
+    def __init__(self, path=None):
+        self.path = path = Path(path) if path is not None else data_dir() / "settings.json"
+        self.lock = RLock()
+        self.data = deepcopy(DEFAULTS)
+        self.data["destination"] = str(path.parent / "downloads")
+        persisted = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+        self.data.update(persisted)
+        if "savedPaths" not in persisted:
+            self.data["savedPaths"][0]["path"] = self.data["destination"]
+        for key, low, high in (("downloadThreads", 1, 16), ("downloadRetries", 0, 10)):
+            value = self.data[key]
+            if type(value) is not int or not low <= value <= high:
+                self.data[key] = DEFAULTS[key]
+        for key, modes in (("themeMode", THEME_MODES), ("openMode", OPEN_MODES), ("closeMode", CLOSE_MODES)):
+            if not isinstance(self.data[key], str) or self.data[key] not in modes:
+                self.data[key] = "ask" if key == "closeMode" else "system"
+        apps = self.data["openApps"]
+        apps = apps if isinstance(apps, dict) else {}
+        self.data["openApps"] = {
+            key: value if isinstance(value := apps.get(key), str) else "" for key in DEFAULTS["openApps"]
+        }
+        stored = self.data.get("automationSettings")
+        self.data["automationSettings"] = settings_values(stored if isinstance(stored, dict) else {}, persisted=True)
+        revision = self.data.get("settingsRevision", 0)
+        self.data["settingsRevision"] = revision if type(revision) is int and revision >= 0 else 0
+
+    def automation(self):
+        with self.lock:
+            return self.data["automationSettings"].copy() | {"settingsRevision": self.data["settingsRevision"]}
+
+    def update_automation(self, changes, expected):
+        validated = settings_values(changes)
+        with self.lock:
+            current = self.data["settingsRevision"]
+            if type(expected) is not int or expected != current:
+                raise Conflict("护栏配置已更新，请刷新后重试")
+            self.update(automationSettings=self.data["automationSettings"] | validated, settingsRevision=current + 1)
+            return self.automation()
+
     def update(self, **changes):
         with self.lock:
             data = self.data | changes
@@ -112,6 +158,8 @@ def relative_folder(value):
     return Path(*segments)
 
 
-def prepare_data():
+def prepare_data(root=None):
+    root = data_dir(root)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     for name in ("secrets", "work", "covers", "logs", "downloads"):
-        (DATA / name).mkdir(parents=True, exist_ok=True)
+        (root / name).mkdir(exist_ok=True, mode=0o700)

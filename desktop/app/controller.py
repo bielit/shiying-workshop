@@ -1,25 +1,23 @@
-import ipaddress
-import os
-import re
+﻿"""Qt signals and local views over the independent engine client."""
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import urlsplit
+from threading import RLock
 
-from PySide6.QtCore import QObject, Signal
-from shared.engine.ipc import RULES, validate
-from shared.engine.policy import links, parts, X_HOSTS, parse_cookies
-from shared.engine.transport import proxy_url
+from PySide6.QtCore import QEventLoop, QObject, Qt, QTimer, Signal
 
-from .config import DATA, FFPROBE, FFMPEG
-from .lan.pairing import Pairing
-from .lan.server import LanServer
-from .platform_win.secrets import Secrets, transform
-from .repository import Repository
-from .scheduler import Scheduler
+from .config import SettingValues
+from .engine_client import EngineUnavailable, EngineVersionError
 
 
-def output_options(operation, options):
-    tracks = ("audioIndex",) if operation == "convert_local" else ("videoId", "audioId")
-    return {key: options[key] for key in ("presetId", "advanced", *tracks) if key in options}
+class Preferences(SettingValues):
+    def __init__(self, controller):
+        self.controller = controller
+        self.lock = RLock()
+        self.data = {}
+
+    def update(self, **changes):
+        self.controller.command("settings_update", changes)
 
 
 class Controller(QObject):
@@ -27,185 +25,255 @@ class Controller(QObject):
     progress = Signal(str, dict)
     preview = Signal(str, str, str, list)
     preview_error = Signal(str, dict)
+    preview_cleared = Signal()
     file_preview = Signal(str, dict)
-    file_error = Signal(str, str)
     connection = Signal(dict)
     lan_changed = Signal()
+    availability = Signal(str)
+    restore_file = Signal(str, list)
+    completed = Signal()
+    polled = Signal(object)
 
-    def __init__(self, settings):
+    def __init__(self, client, *, auto_start=False):
         super().__init__()
-        self.settings = settings
-        self.secrets = Secrets()
-        self.repo = Repository(DATA / "queue.sqlite3", lambda text: transform(text.encode("utf-8")),
-                               lambda value: transform(value, decrypt=True).decode("utf-8"))
-        self.repo.recover()
-        self.pairing = Pairing(self.repo, transform, lambda value: transform(value, decrypt=True))
-        self.lan = LanServer(self.repo, self.pairing, lambda: self.settings.get("destination"), self.lan_changed.emit)
-        self.scheduler = Scheduler(self.repo, self.payload, self.notify)
+        self.client = client
+        self.preferences = Preferences(self)
+        self.snapshot = {}
+        self.instance_id = None
+        self.revision = None
+        self.spawned = None
+        self.stopping = False
+        self.closed = False
+        self.waiting = False
+        self.polling = False
+        self.status = ""
+        self.next_attempt = 0
+        self.backoff = .5
+        self.restart_attempted = False
+        self.seen_previews = {}
+        self.seen_file = None
+        self.home_error = None
+        self.io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="engine-client")
+        self.timer = QTimer(self, interval=400)
+        self.timer.timeout.connect(self.poll)
+        self.polled.connect(self.on_poll, Qt.ConnectionType.QueuedConnection)
+        try:
+            if auto_start:
+                _, self.spawned = self.run_io(self.client.attach)
+            self.apply_sync(self.run_io(self.client.sync), restore=False)
+        except BaseException:
+            self.close()
+            raise
 
-    def notify(self, kind, value):
-        if kind == "changed":
-            self.changed.emit()
-        elif kind == "connection":
-            self.connection.emit(value)
-        else:
-            getattr(self, kind).emit(*value)
+    def run_io(self, fn, *args, **kwargs):
+        loop = QEventLoop(self)
+        self.completed.connect(loop.quit, Qt.ConnectionType.QueuedConnection)
+        self.waiting = True
+        try:
+            future = self.io.submit(fn, *args, **kwargs)
+            future.add_done_callback(lambda _: self.completed.emit())
+            loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            return future.result()
+        finally:
+            self.waiting = False
+            self.completed.disconnect(loop.quit)
+            loop.deleteLater()
 
-    def payload(self, row):
-        operation = row["operation"]
-        opts = row["options"]
-        binary = {"ffmpeg": str(FFMPEG), "ffprobe": str(FFPROBE), "workDir": str(DATA / "work")}
-        payload = {"operation": operation, **binary}
-        if operation == "probe_local":
-            return payload | {"input": self.repo.reference(row)}
-        if operation == "convert_local":
-            payload["input"] = self.repo.reference(row)
-            return payload | output_options(operation, opts)
-        mode = self.settings.get("proxyMode")
-        proxy = {"mode": mode}
-        if mode == "manual":
-            proxy["url"] = self.secrets.read("proxy.dpapi") or self.settings.get("proxyAddress")
-        payload.update(url=self.repo.reference(row), proxy=proxy, remote=bool(row["device"]))
-        if row["kind"] in ("url", "file") and not row["device"] and parts(payload["url"]).hostname in X_HOSTS:
-            cookie_text = self.secrets.read("cookies.dpapi")
-            if cookie_text:
-                payload.update(cookieText=cookie_text, cookieSites=["x.com", "twitter.com"])
-        if operation in ("download_file", "download_and_convert"):
-            payload.update(threads=opts.get("threads", self.settings.get("downloadThreads")),
-                           retries=opts.get("retries", self.settings.get("downloadRetries")))
-        if operation == "download_file":
-            payload["filename"] = opts["title"]
-        if operation == "download_and_convert":
-            payload["mediaId"] = row["media"]
-            payload.update(output_options(operation, opts))
-        return payload
+    def start_polling(self):
+        self.timer.start()
 
-    def probe_file(self, text):
-        url = text.strip()
-        host = parts(url).hostname
-        receipt = self.repo.submit([("file", host, url)], {})
-        self.scheduler.wake.set()
-        self.changed.emit()
-        return receipt["sourceIds"][0]
+    def poll(self):
+        if self.closed or self.stopping or self.waiting or self.polling or time.monotonic() < self.next_attempt:
+            return
+        self.polling = True
+        instance, revision = self.instance_id, self.revision
+        future = self.io.submit(self.client.sync, instance, revision)
+        future.add_done_callback(self.polled.emit)
 
-    def download_file(self, source, filename, threads, override_path=None):
-        folder = self.settings.resolve_file_destination(filename, override_path)
-        self.repo.enqueue(source, "", "download_file",
-                          {"title": filename, "destination": str(folder), "threads": threads,
-                           "retries": self.settings.get("downloadRetries")})
-        self.scheduler.wake.set()
-        self.changed.emit()
-
-    def urls(self, text):
-        inputs = []
-        for url, index in links(text):
-            host = parts(url).hostname
-            label = "推特链接" if host in X_HOSTS else host
-            inputs.append(("url", label, url + (f"/video/{index}" if index else "")))
-        self.submit(inputs)
-
-    def local(self, paths):
-        unique = dict.fromkeys(str(Path(path).resolve()) for path in paths)
-        self.submit([("local", Path(path).name, path) for path in unique if Path(path).is_file()])
-
-    def submit(self, inputs):
-        if not inputs:
-            raise ValueError
-        for offset in range(0, len(inputs), 100):
-            self.repo.submit(inputs[offset:offset + 100], {})
-        self.scheduler.wake.set()
-        self.changed.emit()
-
-    def add_outputs(self, selections, preset, advanced):
-        rule = RULES["start"]["properties"]["payload"]
-        jobs = []
-        for source, kind, item, video, audio, cover in selections:
-            opts = {"title": item["title"], "destination": self.settings.get("destination"),
-                    "presetId": preset, "advanced": advanced, "cover": "save" if cover else "preview",
-                    "coverPath": item.get("localCover")}
-            if kind == "local":
-                op = "convert_local"
-                if audio is not None:
-                    opts["audioIndex"] = audio
+    def on_poll(self, future):
+        self.polling = False
+        if self.closed or self.stopping or self.waiting:
+            return
+        try:
+            update = future.result()
+        except EngineVersionError as exc:
+            self.set_status(str(exc))
+            self.next_attempt = time.monotonic() + 5
+            return
+        except EngineUnavailable:
+            self.next_attempt = time.monotonic() + self.backoff
+            self.backoff = min(5, self.backoff * 2)
+            if not self.client.discovery.path.exists():
+                self.set_status("后台引擎已停止，重新打开程序可启动。")
             else:
-                op = "download_and_convert"
-                opts.update(videoId=video, audioId=audio)
-            source_fields = ({"input": "local"} if kind == "local" else
-                             {"url": "https://example.invalid/", "mediaId": item["id"]})
-            validate({"operation": op, "workDir": "work", **source_fields, **output_options(op, opts)}, rule)
-            jobs.append((source, item["id"], op, opts))
-        if "endMs" in advanced and advanced["endMs"] <= advanced.get("startMs", 0):
-            raise ValueError
-        self.repo.enqueue_many(jobs)
-        self.scheduler.wake.set()
-        self.changed.emit()
+                self.set_status("后台引擎暂时断开，正在重新连接。")
+                if not self.restart_attempted and self.backoff >= 2:
+                    self.restart_attempted = True
+                    try:
+                        self.run_io(self.client.attach)
+                    except OSError:
+                        pass
+            return
+        self.backoff = .5
+        self.set_status("")
+        self.apply_sync(update)
+
+    def set_status(self, status):
+        if status != self.status:
+            self.status = status
+            self.availability.emit(status)
+
+    def apply_sync(self, update, *, restore=True):
+        previous = self.snapshot
+        same = update["instanceId"] == self.instance_id
+        if same and self.revision is not None and update["revision"] < self.revision:
+            return
+        previous_revision = self.revision if same else None
+        self.instance_id, self.revision = update["instanceId"], update["revision"]
+        if update["snapshot"] is not None:
+            self.snapshot = update["snapshot"]
+            self.preferences.data = self.snapshot["settings"]
+            if self.snapshot != previous:
+                self.changed.emit()
+            if self.snapshot["lan"] != previous.get("lan"):
+                self.lan_changed.emit()
+        if restore and update["reset"]:
+            self.restore_home()
+        for event in update["events"]:
+            if previous_revision is not None and event["revision"] <= previous_revision:
+                continue
+            kind, value = event["kind"], event["value"]
+            if kind == "connection":
+                self.connection.emit(value)
+            elif kind == "preview":
+                self.show_preview(value, force=True)
+            elif kind == "file_preview":
+                self.seen_file = value
+                self.file_preview.emit(*value)
+            elif kind == "progress":
+                self.progress.emit(*value)
+        if restore and not update["reset"]:
+            self.refresh_home_error()
+
+    def show_preview(self, preview, *, force=False):
+        source = preview[0]
+        if force or self.seen_previews.get(source) != preview:
+            self.seen_previews[source] = preview
+            self.preview.emit(*preview)
+
+    def restore_home(self):
+        home = self.snapshot["home"]
+        for preview in home["previews"]:
+            self.show_preview(preview)
+        if home["file"] and home["file"][0] == "file_preview" and home["file"][1] != self.seen_file:
+            self.seen_file = home["file"][1]
+            self.restore_file.emit(*home["file"])
+        self.refresh_home_error()
+
+    def refresh_home_error(self):
+        error = self.snapshot["home"]["error"]
+        if error == self.home_error:
+            return
+        previous, self.home_error = self.home_error, error
+        if error.get("errorMessage"):
+            self.preview_error.emit(error["errorMessage"], error.get("debug") or {})
+        elif previous:
+            self.preview_cleared.emit()
+
+    def command(self, name, *args):
+        reply = self.run_io(self.client.command, name, *args, instance=self.instance_id, revision=self.revision)
+        self.apply_sync(reply["sync"])
+        return reply["result"]
+
+    def command_future(self, name, *args, prepare=None):
+        instance, revision = self.instance_id, self.revision
+
+        def request():
+            reply = self.client.command(name, *args, instance=instance, revision=revision)
+            return prepare(reply["result"]) if prepare else reply
+
+        return self.io.submit(request)
+
+    def jobs(self):
+        return self.snapshot["jobs"]
+
+    def job(self, job_id):
+        return next((row for row in self.jobs() if row["id"] == job_id), None)
+
+    def assets(self, category):
+        return self.snapshot["assets"][category]
+
+    def history(self):
+        return self.snapshot["history"]
+
+    def lan_state(self):
+        return self.snapshot["lan"]
 
     def reopen_parse(self, source):
-        record = self.repo.parsed_source(source)
-        if not record:
-            return False
-        self.preview.emit(source, "url", record["label"], record["items"])
-        return True
+        preview = self.command("reopen_parse", source)
+        if preview:
+            self.show_preview(preview, force=True)
+        return bool(preview)
+
+    def probe_file(self, text):
+        return self.command("probe_file", text)
+
+    def download_file(self, source, filename, threads, override_path=None):
+        self.command("download_file", source, filename, threads, override_path)
+
+    def urls(self, text):
+        self.command("urls", text)
+
+    def local(self, paths):
+        return self.command("local", paths)
+
+    def convert_local(self, selections, destination=None):
+        return self.command("convert_local", selections, destination)
+
+    def add_outputs(self, selections, preset, advanced):
+        self.command("add_outputs", selections, preset, advanced)
 
     def remove_parse(self, source=None):
-        self.repo.remove_parse(source)
-        self.changed.emit()
+        self.command("remove_parse", source)
 
     def action(self, job, action):
-        self.repo.action(job, action)
-        self.scheduler.wake.set()
-        self.changed.emit()
+        self.command("action", job, action)
 
     def delete_job(self, job_id):
-        self.scheduler.delete_job(job_id)
+        self.command("delete_job", job_id)
 
-    def clear_finished_jobs(self):
-        self.scheduler.clear_finished_jobs()
+    def clear_finished_jobs(self, group=None):
+        self.command("clear_finished_jobs", group)
 
     def test_connection(self):
-        self.submit([("connection", "推特连接测试", "https://x.com/")])
+        self.command("test_connection")
 
     def set_proxy(self, mode, value):
-        old_display = self.settings.get("proxyAddress")
-        if mode == "manual" and (value != old_display or not value):
-            normalized = proxy_url(value)
-            parsed = urlsplit(normalized)
-            host = parsed.hostname
-            if ":" in host:
-                host = "[" + host + "]"
-            display = f"{parsed.scheme}://{host}:{parsed.port}"
-            self.secrets.write("proxy.dpapi", normalized if parsed.username is not None else "")
-        else:
-            display = old_display
-        self.settings.update(proxyMode=mode, proxyAddress=display)
-        self.changed.emit()
+        self.command("set_proxy", mode, value)
 
-    def import_cookies(self, file):
+    @staticmethod
+    def read_cookie_file(file):
         with Path(file).open("rb") as stream:
             data = stream.read(5 * 1024 * 1024 + 1)
         if len(data) > 5 * 1024 * 1024:
             raise ValueError
-        text = data.decode("utf-8-sig")
-        jar = parse_cookies(text, ["x.com", "twitter.com"])
-        summary = self.cookie_summary(jar)
-        if not summary:
-            raise ValueError
-        self.secrets.write("cookies.dpapi", text)
-        return summary
+        return data.decode("utf-8-sig")
 
-    @staticmethod
-    def cookie_summary(jar):
-        counts = {}
-        for entry in jar:
-            host = entry.domain.lstrip(".")
-            counts[host] = counts.get(host, 0) + 1
-        return counts
+    def import_cookies(self, file):
+        return self.command("import_cookies", self.read_cookie_file(file))
 
     def cookies(self):
-        text = self.secrets.read("cookies.dpapi")
-        return self.cookie_summary(parse_cookies(text, ["x.com", "twitter.com"])) if text else {}
+        return self.command("cookies")
+
+    def stop_engine(self, *, idle_only=False):
+        self.stopping = True
+        try:
+            self.run_io(self.client.stop, self.instance_id, idle_only=idle_only)
+        except BaseException:
+            self.stopping = False
+            raise
 
     def close(self):
-        self.lan.close()
-        self.scheduler.shutdown()
-        self.repo.close()
+        self.closed = True
+        self.timer.stop()
+        self.io.shutdown(wait=True, cancel_futures=True)

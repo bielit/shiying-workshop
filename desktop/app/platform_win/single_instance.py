@@ -1,20 +1,30 @@
-import hashlib
+import os
 import time
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from .job_object import NamedMutex
-from ..config import DESKTOP
+from ..platform_runtime import Discovery, EngineLock, root_key
 
 
 class SingleInstance:
-    def __init__(self):
-        self.name = "Shiying-" + hashlib.sha256(str(DESKTOP).casefold().encode()).hexdigest()[:24]
-        self.mutex = NamedMutex("Local\\" + self.name, own=True)
+    def __init__(self, root):
+        key = root_key(root)
+        self.name = "Shiying-" + key[:24]
+        if os.name == "nt":
+            from .job_object import NamedMutex
+            self.mutex = NamedMutex("Local\\" + self.name, own=True)
+            self.primary = not self.mutex.existed
+            self.lock = None
+        else:
+            directory = Discovery(root).path.parent
+            self.name = str(directory / (key[:24] + ".sock"))
+            self.mutex = None
+            self.lock = EngineLock(directory, key[:24] + ".window")
+            self.primary = self.lock.acquire()
         self.server = None
         self.pending = False
         self.activate = None
 
     def start(self):
-        if self.mutex.existed:
+        if not self.primary:
             deadline = time.monotonic() + 4
             while time.monotonic() < deadline:
                 socket = QLocalSocket()
@@ -46,6 +56,9 @@ class SingleInstance:
     def close(self):
         if self.server:
             self.server.close()
-        if not self.mutex.existed:
-            self.mutex.release(self.mutex.handle)
-        self.mutex.close()
+        if self.mutex:
+            if self.primary:
+                self.mutex.release(self.mutex.handle)
+            self.mutex.close()
+        if self.lock:
+            self.lock.close()

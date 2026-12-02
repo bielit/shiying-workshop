@@ -1,0 +1,7 @@
+yt-dlp>=2025.1
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+PySocks>=1.7.1,<2
+httpx>=0.28,<1
+certifi
+cryptography; sys_platform != "win32"

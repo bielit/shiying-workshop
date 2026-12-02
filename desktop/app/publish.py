@@ -12,6 +12,12 @@ from .repository import uid, utc
 
 RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)$", re.I)
 TYPES = {".mp4": ("video", "video/mp4"), ".mkv": ("video", "video/x-matroska"),
+         ".m4v": ("video", "video/mp4"), ".mov": ("video", "video/quicktime"),
+         ".webm": ("video", "video/webm"), ".avi": ("video", "video/x-msvideo"),
+         ".ts": ("video", "video/mp2t"), ".ogg": ("audio", "audio/ogg"),
+         ".opus": ("audio", "audio/ogg"), ".mka": ("audio", "audio/x-matroska"),
+         ".aac": ("audio", "audio/aac"), ".wav": ("audio", "audio/wav"),
+         ".flac": ("audio", "audio/flac"), ".aiff": ("audio", "audio/aiff"), ".aif": ("audio", "audio/aiff"),
          ".mp3": ("audio", "audio/mpeg"), ".m4a": ("audio", "audio/mp4"),
          ".gif": ("animation", "image/gif"), ".jpg": ("cover", "image/jpeg"),
          ".png": ("cover", "image/png"), ".webp": ("cover", "image/webp")}
@@ -71,6 +77,10 @@ def publish(repo, job, attempt, path, folder, title, ffprobe, expected_hash=None
         info = probe(source, str(ffprobe))
         if not info["video"] and not info["audio"]:
             raise MediaError("DAMAGED")
+        if not info["video"] and kind == "video":
+            kind, mime = "audio", mime.replace("video/", "audio/", 1)
+        elif info["video"] and suffix == ".ogg":
+            kind, mime = "video", "video/ogg"
         duration = info["durationMs"]
     sha = digest(source)
     if expected_hash and expected_hash != sha:

@@ -2,14 +2,17 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QImageReader, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QImageReader, QPainter, QPainterPath, QPixmap
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
-from shared.engine.contracts import PRESETS, SPEC
+from shared.engine.contracts import PRESETS
 from shared.engine.errors import MediaError
+from shared.engine.presets import source_copy_format
 
-from .common import button, card, duration, files, label, message, page, show_diagnostic, size
+from .common import ComboBox, EmptyState, badge, button, card, duration, install_wheel_guard, label, message, page, show_diagnostic, size
+from .format_options import FIELDS, advanced_values, codec_name
+from .icons import bind
 
 FORMATS = {
     "mp4_hd": ("通用高清", "画面和声音符合要求时直接保存，更省时间"),
@@ -19,43 +22,54 @@ FORMATS = {
     "gif_clip": ("循环动图", "默认取开头五秒，不保留声音"),
     "source_copy": ("原画无损", "保持原画和音质，快速保存"),
 }
-FIELDS = {
-    "maxWidth": "最大宽度（像素）", "maxHeight": "最大高度（像素）", "videoKbps": "视频码率（千比特每秒）",
-    "fps": "每秒帧数", "startMs": "开始时间（毫秒）", "endMs": "结束时间（毫秒）", "gifWidth": "动图宽度（像素）",
-}
-MEDIA_FILTER = "视频和音频 (*.mp4 *.m4v *.mkv *.mov *.webm *.avi *.gif *.ts *.mp3 *.m4a *.aac *.wav *.flac);;所有文件 (*)"
 
 
-class DropArea(QWidget):
-    def __init__(self, action, browse):
-        super().__init__()
-        self.setObjectName("dropArea")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setAcceptDrops(True)
-        self.action = action
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 14)
-        text = label("拖入本地视频批量转格式", "sectionTitle")
-        text.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(text)
-        layout.addWidget(button("添加本地视频", browse), 0, Qt.AlignmentFlag.AlignHCenter)
+def selected_tracks(item, quality, audio):
+    video_id = quality.currentData()
+    video = next((track for track in item["qualities"] if track["id"] == video_id), {})
+    audio_id = audio.currentData()
+    if audio.currentIndex() == 0 and video.get("hasAudio"):
+        audio_id = video_id
+    track = next((track for track in item["audioTracks"] if track["id"] == audio_id), {})
+    return video, track, audio_id
 
-    def dragEnterEvent(self, event):
-        if any(url.isLocalFile() for url in event.mimeData().urls()):
-            event.acceptProposedAction()
 
-    def dropEvent(self, event):
-        self.action([url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()])
-        event.acceptProposedAction()
+def format_summary(item, quality, audio):
+    video, track, audio_id = selected_tracks(item, quality, audio)
+    fallback = item.get("sourceExt", "") if quality.currentIndex() == 0 else ""
+    extension = video.get("ext") or (track.get("ext") if not video else None) or fallback
+    audio_ext = track.get("ext")
+    vcodec = video.get("vcodec", "none" if not video and track else "")
+    acodec = track.get("acodec") or (video.get("acodec") if quality.currentData() == audio_id else None)
+    if video and audio_id is None:
+        acodec = video.get("acodec")
+    separate = bool(video and audio_id is not None and quality.currentData() != audio_id)
+    source = f".{extension}" if extension else "后缀待确认"
+    if separate and audio_ext and audio_ext != extension:
+        source += f" + .{audio_ext}"
+    expected = None
+    if vcodec and acodec:
+        expected, _ = source_copy_format(extension, "" if vcodec == "none" else vcodec,
+                                         "" if acodec == "none" else acodec, separate=separate)
+    if expected == "mp4":
+        advice = "可保留原文件。如在播放器中遇到兼容问题，可转为通用高清 MP4。"
+    elif expected in ("webm", "mkv") and video:
+        advice = "如需在聊天软件或旧播放器直接播放，可取消勾选并选择通用高清 MP4。"
+    elif expected:
+        advice = "可保留当前编码，或按播放设备支持的格式转换。"
+    else:
+        advice = "来源未提供完整的格式信息，实际后缀将在下载探测后确定。"
+    return source, codec_name(vcodec), codec_name(acodec), f".{expected}" if expected else "下载后确认", advice
 
 
 class Preview(QWidget):
     def __init__(self, controller):
         super().__init__()
+        install_wheel_guard()
         self.ctrl = controller
         self.rows = []
         self.serial = 0
-        pane, layout = page("首页抓取", "粘贴网页链接，或添加电脑里的文件。选好画质和格式就能保存。")
+        pane, layout = page("首页抓取", "粘贴网页链接解析视频，或输入文件直链下载。")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         scroll = self.scroll = QScrollArea()
@@ -69,7 +83,7 @@ class Preview(QWidget):
         self.input.setPlaceholderText("在此粘贴一条链接，或每行放一条链接")
         self.input.setAccessibleName("网页或文件链接")
         self.input.textChanged.connect(self.suggest_file)
-        self.input.setFixedHeight(67)
+        self.input.setFixedHeight(76)
         entry.addWidget(self.input)
         row = QHBoxLayout()
         self.notice = label("", "muted", True)
@@ -78,8 +92,9 @@ class Preview(QWidget):
         self.diagnostic_button = button("查看排查详情", lambda: show_diagnostic(self, self.debug))
         self.diagnostic_button.hide()
         row.addWidget(self.diagnostic_button)
-        row.addWidget(button("解析网页视频", self.parse, "primary"))
-        row.addWidget(button("多线程直链下载", self.probe_file, "soft"))
+        row.addWidget(button("粘贴", self.input.paste, icon="clipboard"))
+        row.addWidget(button("解析网页视频", self.parse, "primary", icon="link"))
+        row.addWidget(button("多线程直链下载", self.probe_file, "soft", icon="bolt"))
         entry.addLayout(row)
         layout.addWidget(links)
         self.file_source = self.file_info = None
@@ -90,7 +105,7 @@ class Preview(QWidget):
         for widget in (self.file_name, self.file_meta, self.file_target):
             file_box.addWidget(widget)
         file_choices = QHBoxLayout()
-        self.file_paths = QComboBox()
+        self.file_paths = ComboBox()
         self.file_paths.setAccessibleName("本次保存路径")
         self.file_threads = QSpinBox()
         self.file_threads.setRange(1, 16)
@@ -102,22 +117,20 @@ class Preview(QWidget):
         self.file_paths.currentIndexChanged.connect(self.update_file_target)
         self.file_threads.valueChanged.connect(self.update_file_target)
         row = QHBoxLayout()
-        row.addWidget(button("开始多线程下载", self.start_file, "primary"))
+        row.addWidget(button("开始多线程下载", self.start_file, "primary", icon="bolt"))
         row.addWidget(button("关闭", self.close_file))
         row.addStretch()
         file_box.addLayout(row)
         layout.addWidget(self.file_card)
         self.file_card.hide()
         controller.file_preview.connect(self.show_file)
-        controller.file_error.connect(self.file_error)
+        controller.restore_file.connect(self.restore_file)
         controller.changed.connect(self.refresh_file_paths)
-        layout.addWidget(DropArea(self.local, self.browse))
-
         self.history_rows = None
         history, history_form = card()
         history_header = QHBoxLayout()
         history_header.addWidget(label("最近解析（最多保留 20 条）", "sectionTitle"), 1)
-        self.clear_history = button("清空历史", self.clear_parses)
+        self.clear_history = button("清空历史", self.clear_parses, icon="trash")
         history_header.addWidget(self.clear_history)
         history_form.addLayout(history_header)
         self.history_empty = label("解析网页后可从这里继续下载。", "muted")
@@ -131,35 +144,45 @@ class Preview(QWidget):
         history_form.addWidget(self.history)
         actions = QHBoxLayout()
         self.history_actions = [
-            button("重新解析", lambda: self.history_action("parse")),
-            button("复制原链接", lambda: self.history_action("copy")),
-            button("移除", lambda: self.history_action("remove")),
+            button("重新解析", lambda: self.history_action("parse"), icon="retry"),
+            button("复制原链接", lambda: self.history_action("copy"), icon="copy"),
+            button("移除", lambda: self.history_action("remove"), icon="trash"),
         ]
         for action in self.history_actions:
             actions.addWidget(action)
         actions.addStretch()
         history_form.addLayout(actions)
-        layout.addWidget(history)
         self.ctrl.changed.connect(self.refresh_history)
         self.refresh_history()
 
         self.preview_layout = QVBoxLayout()
-        self.empty = label("还没有可选的作品。解析完成后会在这里显示预览。", "muted", True)
+        self.preview_layout.setSpacing(14)
+        self.empty = EmptyState("media", "暂无作品预览", "解析完成后，可在这里查看作品并选择要保存的内容。")
         self.preview_layout.addWidget(self.empty)
         layout.addLayout(self.preview_layout)
 
         options, form = card()
-        form.addWidget(label("转格式预设", "sectionTitle"))
-        grid = QGridLayout()
+        self.keep_original = QCheckBox("不转格式，保留原文件")
+        self.keep_original.setChecked(True)
+        self.keep_original.setProperty("role", "sectionTitle")
+        format_controls = QHBoxLayout()
+        format_controls.addWidget(self.keep_original, 1)
+        self.format_button = button("查看后缀与格式详情", self.show_format_details, "soft", icon="external")
+        format_controls.addWidget(self.format_button)
+        form.addLayout(format_controls)
+        self.format_info = badge("")
+        self.format_info.setWordWrap(True)
+        form.addWidget(self.format_info)
+        preset_label = label("转换格式预设")
+        form.addWidget(preset_label)
+        self.preset_combo = ComboBox()
+        self.preset_combo.setAccessibleName("转换格式预设")
+        preset_label.setBuddy(self.preset_combo)
         self.preset = "mp4_hd"
-        self.presets = {}
-        for index, (key, (caption, hint)) in enumerate(FORMATS.items()):
-            pick = button(caption, lambda checked, k=key: self.set_preset(k), "preset")
-            pick.setCheckable(True)
-            pick.setToolTip(hint)
-            self.presets[key] = pick
-            grid.addWidget(pick, index // 3, index % 3)
-        form.addLayout(grid)
+        for key, (caption, hint) in FORMATS.items():
+            self.preset_combo.addItem(caption, key)
+            self.preset_combo.setItemData(self.preset_combo.count() - 1, hint, Qt.ItemDataRole.ToolTipRole)
+        form.addWidget(self.preset_combo)
         self.hint = label("", "muted", True)
         form.addWidget(self.hint)
         self.advanced_toggle = button("展开高级参数", self.toggle)
@@ -181,24 +204,31 @@ class Preview(QWidget):
         form.addWidget(self.advanced_panel)
         self.advanced_panel.hide()
         layout.addWidget(options)
+        layout.addWidget(history)
         layout.addStretch()
 
         bar = QWidget()
         bar.setObjectName("footer")
         footer = QHBoxLayout(bar)
-        footer.setContentsMargins(28, 10, 28, 10)
+        footer.setContentsMargins(24, 10, 24, 10)
         self.selected = label("已选 0 项", "muted")
         footer.addWidget(self.selected, 1)
-        self.submit_button = button("下载并保存", self.submit, "primary")
+        self.submit_button = button("下载并保存", self.submit, "primary", icon="download")
         footer.addWidget(self.submit_button)
         outer.addWidget(bar)
         self.set_preset(self.preset)
+        self.preset_combo.currentIndexChanged.connect(lambda: self.set_preset(self.preset_combo.currentData()))
+        self.keep_original.toggled.connect(self.original_changed)
+        self.original_changed(self.keep_original.isChecked())
         self.update_selection()
         self.ctrl.preview.connect(self.add_preview)
         self.ctrl.preview_error.connect(self.show_preview_error)
-        last_error = self.ctrl.repo.latest_preview_error()
-        if last_error.get("errorMessage"):
-            self.show_preview_error(last_error["errorMessage"], last_error.get("debug"))
+        self.ctrl.preview_cleared.connect(self.clear_preview_error)
+
+    def restore_file(self, kind, data):
+        if kind == "file_preview":
+            self.file_source = data[0]
+            self.show_file(*data)
 
     def suggest_file(self):
         text = self.input.toPlainText().strip()
@@ -207,7 +237,7 @@ class Preview(QWidget):
         except ValueError:
             return
         suffix = Path(unquote(url.path)).suffix.lower()
-        known = any(suffix.lstrip(".") in row["extensions"] for row in self.ctrl.settings.get("suffixRules"))
+        known = any(suffix.lstrip(".") in row["extensions"] for row in self.ctrl.preferences.get("suffixRules"))
         if url.scheme in ("https", "http") and url.hostname and known and not any(c.isspace() for c in text):
             self.show_preview_error("看起来是文件直链，可以使用「多线程直链下载」。", None)
 
@@ -220,35 +250,35 @@ class Preview(QWidget):
         self.open_file_link(text)
 
     def open_file_link(self, url):
+        self.clear_notice()
         self.close_file()
         self.input.setPlainText(url)
+        self.show_preview_error("正在检查直链文件……", None)
         try:
             self.file_source = self.ctrl.probe_file(url)
-            self.show_preview_error("正在检查直链文件……", None)
+            cached = self.ctrl.snapshot["home"]["file"]
+            if cached and cached[1][0] == self.file_source:
+                self.restore_file(*cached)
         except (MediaError, ValueError):
             self.show_preview_error("请粘贴一条完整的 HTTP 或 HTTPS 直链。", None)
         except OSError:
             self.show_preview_error("无法保存探测任务，请检查磁盘。", None)
 
-    def file_error(self, source, text):
-        if source == self.file_source:
-            self.show_preview_error(text, None)
-
     def show_file(self, source, info):
         if source != self.file_source:
             return
+        self.clear_notice()
         self.file_info = info
         self.file_name.setText(info["filename"])
-        self.file_threads.setValue(self.ctrl.settings.get("downloadThreads"))
+        self.file_threads.setValue(self.ctrl.preferences.get("downloadThreads"))
         self.file_threads.setEnabled(info["supportsMultiThread"])
         self.refresh_file_paths()
         self.file_card.show()
-        self.show_preview_error("", None)
 
     def refresh_file_paths(self):
         if not self.file_info:
             return
-        paths = self.ctrl.settings.get("savedPaths")
+        paths = self.ctrl.preferences.get("savedPaths")
         old = self.file_paths.currentData()
         self.file_paths.blockSignals(True)
         self.file_paths.clear()
@@ -267,7 +297,7 @@ class Preview(QWidget):
                 if info["supportsMultiThread"] else "本次使用单线程")
         self.file_meta.setText(f'{size(info["sizeBytes"])}  ·  {mode}')
         try:
-            rule, folder = self.ctrl.settings.file_destination(info["filename"], self.file_paths.currentData())
+            rule, folder = self.ctrl.preferences.file_destination(info["filename"], self.file_paths.currentData())
             prefix = f"自动命中「{rule}」 · " if rule else ""
             self.file_target.setText(prefix + f"预计保存到 {folder}")
         except (ValueError, OSError):
@@ -291,26 +321,22 @@ class Preview(QWidget):
         self.notice.setText(message)
         self.diagnostic_button.setVisible(bool(debug))
 
-    def browse(self):
-        values = files(self, "添加本地媒体", MEDIA_FILTER)
-        if values:
-            self.local(values)
+    def clear_notice(self):
+        self.show_preview_error("", None)
 
-    def local(self, paths):
-        try:
-            self.ctrl.local(paths)
-            self.show_preview_error("已加入探测队列。可在任务队列查看进展。", None)
-        except Exception:
-            message(self, "无法添加文件", "请添加电脑上能够打开的媒体文件。")
+    def clear_preview_error(self):
+        if self.debug is not None:
+            self.clear_notice()
 
     def parse(self):
+        self.clear_notice()
         text = self.input.toPlainText().strip()
         if not text:
             text = QApplication.clipboard().text().strip()
         try:
+            self.show_preview_error("已加入解析队列。可在任务队列查看进展。", None)
             self.ctrl.urls(text)
             self.input.clear()
-            self.show_preview_error("已加入解析队列。可在任务队列查看进展。", None)
         except (MediaError, ValueError):
             self.show_preview_error("没有找到有效链接，请粘贴网页或媒体的链接。", None)
         except Exception:
@@ -318,13 +344,18 @@ class Preview(QWidget):
 
     def set_preset(self, preset):
         self.preset = preset
-        for key, pick in self.presets.items():
-            pick.setChecked(key == preset)
-        self.hint.setText(FORMATS[preset][1])
+        self.preset_combo.setCurrentIndex(self.preset_combo.findData(preset))
+        self.hint.setText(FORMATS["source_copy" if self.keep_original.isChecked() else preset][1])
         allowed = PRESETS[preset]["advanced"]
         for key, widgets in self.fields.items():
             for widget in widgets:
                 widget.setVisible(key in allowed)
+
+    def original_changed(self, enabled):
+        self.preset_combo.setEnabled(not enabled)
+        self.advanced_toggle.setEnabled(not enabled)
+        self.advanced_panel.setEnabled(not enabled)
+        self.hint.setText(FORMATS["source_copy" if enabled else self.preset][1])
 
     def toggle(self):
         expanded = self.advanced_toggle.isChecked()
@@ -332,7 +363,7 @@ class Preview(QWidget):
         self.advanced_toggle.setText("收起高级参数" if expanded else "展开高级参数")
 
     def refresh_history(self):
-        records = self.ctrl.repo.recent_parses()
+        records = self.ctrl.history()
         if records == self.history_rows:
             return
         self.history_rows = records
@@ -352,6 +383,8 @@ class Preview(QWidget):
             row_height = self.history.sizeHintForRow(0) + 2 * self.history.spacing()
             self.history.setFixedHeight(min(152, len(records) * row_height + 4))
         self.history.setVisible(bool(records))
+        for action in self.history_actions:
+            action.setVisible(bool(records))
         self.history_empty.setVisible(not records)
         self.clear_history.setEnabled(bool(records))
         self.history_actions_changed()
@@ -376,37 +409,41 @@ class Preview(QWidget):
         if item is None:
             return
         source = item.data(Qt.ItemDataRole.UserRole)
-        if action == "remove":
-            self.ctrl.remove_parse(source)
-            return
-        record = self.ctrl.repo.parsed_source(source)
-        if not record:
-            return
         try:
-            url = self.ctrl.repo.reference(record)
+            if action == "remove":
+                self.ctrl.remove_parse(source)
+                return
+            url = self.ctrl.command("parse_link", source)
+            if not url:
+                return
             if action == "copy":
                 QApplication.clipboard().setText(url)
                 self.show_preview_error("已复制原链接。", None)
             else:
-                self.ctrl.urls(url)
+                self.clear_notice()
                 self.show_preview_error("已加入重新解析队列。", None)
+                self.ctrl.urls(url)
         except (ValueError, OSError):
             message(self, "无法打开原链接", "请重新粘贴网页链接后解析。")
 
     def clear_parses(self):
         if QMessageBox.question(self, "清空历史解析", "清空最近的解析记录？",
                                 defaultButton=QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
-            self.ctrl.remove_parse()
+            try:
+                self.ctrl.remove_parse()
+            except OSError:
+                message(self, "解析记录未清空", "请检查后台引擎连接和本机任务库。")
 
     def add_preview(self, source, kind, origin, items):
+        if kind != "url":
+            return
+        self.clear_notice()
         for row in tuple(self.rows):
             if row[0] == source:
                 self.rows.remove(row)
                 self.preview_layout.removeWidget(row[-1])
                 row[-1].deleteLater()
         self.empty.hide()
-        if self.debug is None:
-            self.notice.setText("已准备好预览，请选择要保存的作品。")
         if origin == "推特链接" and len(items) > 1 and not all(item["selected"] for item in items):
             link = button("选中整条推文的作品", lambda: self.select_source(source))
             self.preview_layout.addWidget(link, 0, Qt.AlignmentFlag.AlignLeft)
@@ -419,7 +456,7 @@ class Preview(QWidget):
             cover.setObjectName("thumbnail")
             cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
             cover.setFixedSize(124, 72)
-            cover.setText("预览图")
+            cover.setAccessibleName("预览图")
             cover_available = False
             if item.get("localCover"):
                 reader = QImageReader(item["localCover"])
@@ -428,9 +465,20 @@ class Preview(QWidget):
                     reader.setScaledSize(dimensions.scaled(248, 144, Qt.AspectRatioMode.KeepAspectRatio))
                     image = reader.read()
                     if not image.isNull():
-                        image.setDevicePixelRatio(2.)
-                        cover.setPixmap(QPixmap.fromImage(image))
+                        rounded = QPixmap(image.size())
+                        rounded.fill(Qt.GlobalColor.transparent)
+                        painter = QPainter(rounded)
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                        mask = QPainterPath()
+                        mask.addRoundedRect(QRectF(image.rect()), 16, 16)
+                        painter.setClipPath(mask)
+                        painter.drawImage(0, 0, image)
+                        painter.end()
+                        rounded.setDevicePixelRatio(2.)
+                        cover.setPixmap(rounded)
                         cover_available = True
+            if not cover_available:
+                bind(cover, "media", size=24, tone="accent")
             line.addWidget(cover)
             meta = QVBoxLayout()
             line.addLayout(meta, 1)
@@ -439,6 +487,9 @@ class Preview(QWidget):
             details = " · ".join(part for part in (origin if origin == "推特链接" else "",
                                                    duration(item["durationMs"]), item["label"]) if part)
             meta.addWidget(label(details, "muted", True))
+            format_line = badge("", "neutral")
+            format_line.setObjectName("sourceFormat")
+            meta.addWidget(format_line, 0, Qt.AlignmentFlag.AlignLeft)
             selected = QCheckBox("选中")
             selected.setChecked(item.get("selected", True))
             selected.toggled.connect(self.update_selection)
@@ -446,7 +497,7 @@ class Preview(QWidget):
 
             choices = QHBoxLayout()
             content.addLayout(choices)
-            quality, audio = QComboBox(), QComboBox()
+            quality, audio = ComboBox(), ComboBox()
             quality.setAccessibleName("画质")
             audio.setAccessibleName("音轨")
             quality.addItem("可用最高", item.get("defaultVideo"))
@@ -461,6 +512,14 @@ class Preview(QWidget):
                 channels = f' · {track["channels"]} 声道' if track["channels"] else ""
                 audio.addItem(f"音轨 {index}" + channels, track["id"])
             audio.setEnabled(bool(item["audioTracks"]))
+            def refresh_format(_=None, entry=item, v=quality, a=audio, display=format_line):
+                suffix, video_codec, audio_codec, _, _ = format_summary(entry, v, a)
+                display.setText(f"{suffix} · {video_codec}/{audio_codec}")
+                self.update_selection()
+
+            quality.currentIndexChanged.connect(refresh_format)
+            audio.currentIndexChanged.connect(refresh_format)
+            refresh_format()
             choices.addWidget(label("画质"))
             choices.addWidget(quality)
             choices.addSpacing(6)
@@ -482,19 +541,39 @@ class Preview(QWidget):
     def update_selection(self):
         selected = [row for row in self.rows if row[3] and row[3].isChecked()]
         self.selected.setText(f"已选 {len(selected)} 项")
-        self.submit_button.setText("开始转格式" if selected and all(r[1] == "local" for r in selected) else "下载并保存")
         self.submit_button.setEnabled(bool(selected))
+        self.format_button.setEnabled(bool(selected))
+        suffixes = dict.fromkeys(format_summary(row[2], row[4], row[5])[3] for row in selected)
+        summary = f'保留原文件预计保存为 {"、".join(suffixes)}' if suffixes else "选中作品即可查看原格式与预计后缀"
+        self.format_info.setText(f"格式预览 · {summary}")
+
+    def show_format_details(self):
+        dialog = QDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle("后缀与格式详情")
+        dialog.resize(620, 400)
+        layout = QVBoxLayout(dialog)
+        body = QPlainTextEdit()
+        body.setAccessibleName("后缀与格式详情")
+        body.setReadOnly(True)
+        details = []
+        for _, _, item, selected, quality, audio, _, _ in self.rows:
+            if selected and selected.isChecked():
+                source, vcodec, acodec, expected, advice = format_summary(item, quality, audio)
+                details.append(f'{item["title"]}\n原始封装 {source}\n视频 {vcodec} · 音频 {acodec}\n'
+                               f'保留原文件预计后缀 {expected}\n{advice}')
+        body.setPlainText("\n\n".join(details))
+        layout.addWidget(body)
+        layout.addWidget(button("关闭", dialog.accept), 0, Qt.AlignmentFlag.AlignRight)
+        dialog.open()
 
     def submit(self):
         selected = [row for row in self.rows if row[3] and row[3].isChecked()]
-        advanced = {}
+        preset = "source_copy" if self.keep_original.isChecked() else self.preset
         try:
-            for key, (_, edit) in self.fields.items():
-                text = edit.text().strip()
-                if text and key in PRESETS[self.preset]["advanced"]:
-                    advanced[key] = int(text)
-            self.ctrl.add_outputs([(s, k, i, v.currentData(), a.currentData(), c.isChecked())
-                                   for s, k, i, _, v, a, c, _ in selected], self.preset, advanced)
+            self.ctrl.add_outputs([(s, k, i, v.currentData(), selected_tracks(i, v, a)[2], c.isChecked())
+                                   for s, k, i, _, v, a, c, _ in selected],
+                                  preset, advanced_values(self.fields, preset))
         except (ValueError, MediaError):
             message(self, "请检查高级参数", "请输入有效的整数，结束时间须晚于开始时间。")
             return

@@ -1,3 +1,4 @@
+import groovy.json.JsonSlurper
 import java.util.Properties
 
 plugins {
@@ -5,6 +6,15 @@ plugins {
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
+
+val versionFile = rootProject.file("../version.json")
+val productVersion = JsonSlurper().parseText(providers.fileContents(layout.file(provider { versionFile })).asText.get())
+val versionFields = productVersion as? Map<*, *> ?: error("version.json must contain an object")
+val productVersionName = (versionFields["version"] as? String)
+    ?.takeIf { it.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+")) }
+    ?: error("version.json: version must be a three-part version string")
+val productVersionCode = (versionFields["versionCode"] as? Int)?.takeIf { it > 0 }
+    ?: error("version.json: versionCode must be a positive integer")
 
 val localSigning = Properties()
 val signingFile = rootProject.file(".local/keys/release-signing.properties")
@@ -63,12 +73,15 @@ android {
         applicationId = "cn.shiying.workshop"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = productVersionCode
+        versionName = productVersionName
         ndk { abiFilters += selectedAbis }
     }
     splits { abi { isEnable = false } }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -99,6 +112,9 @@ android {
             if (releaseSigningReady) signingConfig = signingConfigs.getByName("localRelease")
         }
     }
+}
+androidComponents {
+    beforeVariants(selector().withBuildType("release")) { it.enable = abiMode == "arm64" }
 }
 tasks.named("preBuild") { dependsOn(syncShiyingShared, syncCxxRuntime) }
 kotlin { jvmToolchain(17) }

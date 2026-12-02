@@ -4,6 +4,7 @@ import io
 import os
 import re
 from collections import deque
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from pathlib import PurePosixPath
 from urllib.parse import urljoin, urlsplit
 from urllib.error import HTTPError
@@ -94,7 +95,32 @@ class CaptureLogger:
         self.append("错误", message)
 
 
-def catalog(info, preselect=None):
+def duration_ms(value, *, precise=False):
+    try:
+        ms = Decimal(str(value)) * 1000
+        if not ms.is_finite() or ms < 0 or ms >= 2**53:
+            return None
+        return int(ms.to_integral_value(rounding=ROUND_CEILING)) if precise else round(ms)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def estimated_bytes(fmt, duration):
+    for key in ("filesize", "filesize_approx"):
+        value = fmt.get(key)
+        if type(value) in (int, float) and 0 < value < 2**53:
+            return round(value)
+    rate = fmt.get("tbr")
+    if duration and type(rate) in (int, float) and 0 < rate < 10**7:
+        return round(rate * duration / 8)
+    return None
+
+
+def format_fields(fmt, *keys):
+    return {key: fmt[key] for key in keys if isinstance(fmt.get(key), str) and fmt[key]}
+
+
+def catalog(info, preselect=None, *, automation=False):
     items, tracks, seen = [], {}, set()
     position = 0
 
@@ -137,23 +163,33 @@ def catalog(info, preselect=None):
                                  f.get("abr") or f.get("tbr") or 0, f["format_id"]==best),reverse=True)
         if not video and not audio:
             return
+        source_ext = (video or audio)[0].get("ext") or entry.get("ext")
+        source = {"sourceExt": source_ext} if isinstance(source_ext, str) and source_ext else {}
         seen.add(mid)
         tracks[mid] = available
         silent_gif = not audio and (entry.get("ext")=="gif" or entry.get("is_animated_gif")
                                     or "twitter" in str(entry.get("extractor_key",entry.get("extractor",""))).lower())
         index = entry.get("playlist_index") or position
-        items.append({"id":mid,"title":entry.get("title") or "未命名媒体","index":index,
-                      "durationMs":round(entry["duration"]*1000) if entry.get("duration") is not None else None,
+        duration = duration_ms(entry.get("duration"), precise=automation)
+        author = next((entry[k] for k in ("uploader", "creator", "channel")
+                       if isinstance(entry.get(k), str) and entry[k]), None)
+        items.append({**source, "id":mid,"title":entry.get("title") or "未命名媒体","index":index, "author":author,
+                      "durationMs":duration,
                       "selected":preselect is None or index==preselect,"label":"动图・无声" if silent_gif else "",
                       "qualities":[{"id":f["format_id"],"width":f.get("width") or 0,"height":f.get("height") or 0,
-                                    "fps":f.get("fps") or 0,"hasAudio":f in audio} for f in video],
+                                    "fps":f.get("fps") or 0,"hasAudio":f in audio,
+                                    "estimatedBytes":estimated_bytes(f, duration),
+                                    **format_fields(f, "ext", "vcodec", "acodec")} for f in video],
                       "audioTracks":[{"id":f["format_id"],"language":f.get("language") or "未标注",
                                       "name":f.get("format_note") or "原始音轨","channels":f.get("audio_channels") or 0,
-                                      "kbps":f.get("abr") or 0,"embedded":f in video} for f in audio],
+                                      "kbps":f.get("abr") or 0,"embedded":f in video,
+                                      **format_fields(f, "ext", "acodec")} for f in audio],
                       "covers":[{"id":str(c.get("id",i)),"url":c["url"],"width":c.get("width") or 0,
                                  "height":c.get("height") or 0} for i,c in enumerate(entry.get("thumbnails") or [])
                                 if c.get("url","").startswith(("http://","https://"))],
                       "defaultVideo":best,"defaultAudio":audio[0]["format_id"] if audio else None})
+        if automation and (entry.get("is_live") or entry.get("live_status") in ("is_live", "is_upcoming", "post_live")):
+            items[-1]["reasonCode"] = "LIVE"
     visit(info,0)
     if not items:
         raise MediaError("NO_MEDIA")
@@ -218,24 +254,24 @@ def hls_formats(playlist, base):
     return formats
 
 
-def extract(url, net):
+def extract(url, net, *, automation=False):
     logger = CaptureLogger(net)
     failures = deque(maxlen=1)
     try:
         url, index = policy.normalize(url)
         if PurePosixPath(urlsplit(url).path).suffix.lower() in (
                 ".mp4",".webm",".mkv",".mp3",".m4a",".mov",".m3u8",".ts",".aac",".ogg"):
-            return catalog(direct_info(url,net),index)
+            return catalog(direct_info(url,net),index,automation=automation)
         try:
             with youtube_dl(net, logger, failures) as ydl:
                 info = ydl.extract_info(url,download=False)
             if failures:
                 raise failures[0]
-            return catalog(info,index)
+            return catalog(info,index,automation=automation)
         except MediaError as exc:
             if exc.code == "EXTRACTOR" and urlsplit(url).hostname not in policy.X_HOSTS:
                 try:
-                    return catalog(direct_info(url,net),index)
+                    return catalog(direct_info(url,net),index,automation=automation)
                 except MediaError as fallback:
                     if fallback.code != "NO_MEDIA":
                         raise

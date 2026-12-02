@@ -7,6 +7,7 @@ from .errors import MediaError, redact_diagnostic
 from .policy import check_mp4
 
 NO_WINDOW = getattr(subprocess,"CREATE_NO_WINDOW",0)
+MEDIA_DEMUXERS = "mov,matroska,webm,mp3,aac,wav,flac,ogg,mpegts,mpeg,avi,flv,asf,aiff,gif"
 
 
 def ratio(value, default=0):
@@ -16,9 +17,13 @@ def ratio(value, default=0):
         return default
 
 
-def parse(info):
+def parse(info, *, precise=False):
     fmt = info.get("format",{})
-    result = {"container":fmt.get("format_name",""),"durationMs":round(1000*ratio(fmt.get("duration"))),
+    duration = round(1000*ratio(fmt.get("duration")))
+    if precise:
+        from .extract import duration_ms
+        duration = duration_ms(fmt.get("duration"), precise=True)
+    result = {"container":fmt.get("format_name",""),"durationMs":duration,
               "video":[],"audio":[],"pictures":[]}
     for s in info.get("streams",[]):
         common = {"index":s["index"],"codec":s.get("codec_name",""),"profile":s.get("profile",""),
@@ -40,21 +45,22 @@ def parse(info):
     return result
 
 
-def probe(path, binary="ffprobe"):
+def probe(path, binary="ffprobe", *, timeout=60, automation=False):
     path = Path(path).resolve()
     if not path.is_file():
         raise MediaError("MISSING_FILE")
     with path.open("rb") as src:
         check_mp4(src)
     try:
-        result = subprocess.run([binary,"-v","error","-protocol_whitelist","file,pipe","-show_format",
+        formats = ["-format_whitelist", MEDIA_DEMUXERS] if automation else []
+        result = subprocess.run([binary,"-v","error","-protocol_whitelist","file,pipe",*formats,"-show_format",
                                  "-show_streams","-of","json",str(path)],capture_output=True,
-                                creationflags=NO_WINDOW,timeout=60)
+                                creationflags=NO_WINDOW,timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MediaError("ENGINE", raw=redact_diagnostic(exc)) from exc
     if result.returncode:
         error = result.stderr.decode("utf-8", "replace")
         raise MediaError("DAMAGED", raw=redact_diagnostic(error, tail=True) or f"FFprobe exit {result.returncode}",
                          raw_type="FFprobe")
-    return parse(json.loads(result.stdout))
+    return parse(json.loads(result.stdout), precise=automation)
 

@@ -11,9 +11,9 @@ from uuid import UUID
 from shared.engine.contracts import ERRORS
 from shared.engine.errors import MediaError, describe
 
-from .config import DATA, FFMPEG, FFPROBE
+from .config import data_dir, media_tool
 from .publish import publish
-from .repository import ACTIVE, FINISHED, Conflict
+from .repository import ACTIVE, FINISHED, PARSE_OPERATIONS, Conflict
 from .worker_host import WorkerHost, fetch_cover
 
 LIMITS = {"parse": 2, "download": 2, "convert": 1}
@@ -53,10 +53,12 @@ def selection(item, options):
 
 class Scheduler:
     def __init__(self, repo, make_payload, notify=lambda *_: None, *, host=None,
-                 data=DATA, ffprobe=FFPROBE, autostart=True):
+                 data=None, ffprobe=None, auto=None, autostart=True):
         self.repo, self.make_payload, self.notify = repo, make_payload, notify
-        self.host = host or WorkerHost()
-        self.data, self.ffprobe = data, ffprobe
+        self.data = data_dir(data)
+        self.ffprobe = media_tool("ffprobe") if ffprobe is None else ffprobe
+        self.host = host or WorkerHost(self.data)
+        self.auto = auto
         self.stop_dispatch = threading.Event()
         self.force = threading.Event()
         self.wake = threading.Event()
@@ -80,6 +82,8 @@ class Scheduler:
 
     def dispatch(self):
         with self.lock:
+            if self.auto:
+                self.auto.files.sweep()
             for row in self.repo.candidates():
                 if self.stop_dispatch.is_set() or len(self.running) >= 8:
                     return
@@ -88,7 +92,11 @@ class Scheduler:
                 group = category(row["operation"])
                 if sum(slot == group for slot in self.running.values()) >= LIMITS[group]:
                     continue
-                claimed = self.repo.claim(row["id"], RUN_STATES[group])
+                if self.auto:
+                    candidate = self.repo.job(row["id"])
+                    if candidate and candidate["origin"] == "automation":
+                        self.auto.before_claim(candidate)
+                claimed = self.repo.claim(row["id"], RUN_STATES[group], self.auto.claim if self.auto else None)
                 if claimed:
                     self.running[row["id"]] = group
                     self.pool.submit(self._run, claimed)
@@ -96,6 +104,7 @@ class Scheduler:
     def _run(self, row):
         job, attempt = row["id"], row["attempt"]
         operation = row["operation"]
+        automatic = row["origin"] == "automation"
         metadata = []
         last_ui, last_disk, last_stage = 0., 0., None
 
@@ -124,8 +133,8 @@ class Scheduler:
                     self.repo.change(job, attempt, state=state, stage=stage, details=data,
                                      expected=ACTIVE[:3] + ("waiting_convert",))
                     last_disk, last_stage = now, stage
-                if now - last_ui >= .25:
-                    self.notify("progress", (job, data))
+                if not automatic and now - last_ui >= .25:
+                    self.notify("progress", (job, data | {"attempt": attempt}))
                     last_ui = now
 
         try:
@@ -134,14 +143,26 @@ class Scheduler:
             kind, result = self.host.run(job, attempt, payload, report, command, self.force)
             if command() or kind == "done" and result["state"] != "completed":
                 state = "cancelled" if command() == "cancel" or result.get("state") == "cancelled" else "paused"
-                self.repo.change(job, attempt, state=state, stage=state)
+                if automatic:
+                    self.auto.stopped(row, state)
+                else:
+                    self.repo.change(job, attempt, state=state, stage=state)
+            elif automatic:
+                if kind == "error":
+                    self.auto.fail(row, result, metadata, retry=not self.stop_dispatch.is_set())
+                elif operation in ("probe_url", "probe_file"):
+                    self.auto.preview_done(row, payload, metadata, result["result"])
+                else:
+                    self.auto.publish(row, result["result"])
             elif kind == "error":
                 self._fail(row, result)
             elif operation in ("probe_url", "probe_local"):
                 self._preview(row, payload, metadata)
             elif operation == "probe_file":
-                self.repo.change(job, attempt, state="completed", stage="completed")
-                self.notify("file_preview", (row["source"], result["result"]))
+                preview = {key: result["result"][key]
+                           for key in ("filename", "sizeBytes", "supportsMultiThread") if key in result["result"]}
+                self.repo.change(job, attempt, state="completed", stage="completed", details={"filePreview": preview})
+                self.notify("file_preview", (row["source"], preview))
             elif operation == "test_connection":
                 self.repo.change(job, attempt, state="completed", stage="completed")
                 self.notify("connection", result["result"])
@@ -151,7 +172,11 @@ class Scheduler:
             current = self.repo.job(job)["state"]
             stage = {"publishing": "publish", "converting": "convert", "waiting_convert": "convert",
                      "downloading": "download", "probing": "probe" if operation == "probe_local" else "extract"}
-            self._fail(row, describe(exc, stage.get(current, "ipc"), {}))
+            error = describe(exc, stage.get(current, "ipc"), {})
+            if automatic:
+                self.auto.fail(row, error, metadata, retry=False)
+            else:
+                self._fail(row, error)
         finally:
             with self.lock:
                 self.running.pop(job, None)
@@ -169,6 +194,8 @@ class Scheduler:
             row = self.repo.job(job_id)
             if row is None:
                 return
+            if row["origin"] == "automation":
+                raise Conflict("自动化订单使用独立清理入口")
             if job_id in self.running:
                 self.removing.add(job_id)
                 try:
@@ -182,11 +209,17 @@ class Scheduler:
         self.wake.set()
         self.notify("changed", None)
 
-    def clear_finished_jobs(self):
+    def clear_finished_jobs(self, group=None):
+        if group not in (None, "outputs", "parses"):
+            raise ValueError("任务分组无效")
         with self.lock, self.repo.lock:
-            rows = {row["id"]: row for row in self.repo.snapshot() if row["state"] in FINISHED}
+            snapshot = self.repo.snapshot()
+            rows = {row["id"]: row for row in snapshot
+                    if row["state"] in FINISHED and row["origin"] != "automation"
+                    and (group is None or (row["operation"] in PARSE_OPERATIONS) == (group == "parses"))}
+            excluded = {row["id"] for row in snapshot if row["id"] not in rows}
             self.removing.update(rows.keys() & self.running.keys())
-            for job_id in self.repo.clear_finished_jobs(exclude=self.running):
+            for job_id in self.repo.clear_finished_jobs(exclude=self.running.keys() | excluded):
                 self._discard_work(rows[job_id])
         self.notify("changed", None)
 
@@ -212,7 +245,7 @@ class Scheduler:
 
     def _preview(self, row, payload, items):
         job, attempt = row["id"], row["attempt"]
-        remote = bool(row["device"])
+        remote = row["origin"] == "lan"
         for item in items:
             if self.force.is_set() or self.repo.job(job)["state"] in STOPS:
                 break
@@ -229,8 +262,9 @@ class Scheduler:
             children = [(item, selection(item, row["options"])) for item in items
                         if remote and item["selected"]]
             self.repo.metadata(row, items, children)
-            self.repo.change(job, attempt, state="completed", stage="completed")
-        if not remote:
+            details = {"localProbe": items[0]["localProbe"]} if row["kind"] == "local" else None
+            self.repo.change(job, attempt, state="completed", stage="completed", details=details)
+        if not remote and row["kind"] == "url":
             self.notify("preview", (row["source"], row["kind"], row["label"], items))
 
     def _publish(self, row, result):
@@ -291,7 +325,7 @@ class Scheduler:
                                        expected=ACTIVE)
             if changed and row["operation"] == "probe_file":
                 self.notify("file_error", (row["source"], message))
-            if changed and row["operation"] == "probe_url" and not row["device"]:
+            if changed and row["operation"] == "probe_url" and row["origin"] == "desktop":
                 self.notify("preview_error", (message, debug))
         if row["operation"] == "test_connection":
             self.notify("connection", {"message": ERRORS.get(code, ERRORS["ENGINE"])["message"]})
@@ -299,15 +333,23 @@ class Scheduler:
     def shutdown(self, timeout=12):
         self.stop_dispatch.set()
         self.wake.set()
+        deadline = time.monotonic() + timeout
         if self.thread.is_alive():
-            self.thread.join()
-        for job in list(self.running):
+            self.thread.join(timeout)
+        with self.lock:
+            running = tuple(self.running)
+        for job in running:
             try:
                 self.repo.action(job, "pause")
             except Exception:
                 pass
-        deadline = time.monotonic() + timeout
         while self.running and time.monotonic() < deadline:
-            time.sleep(.1)
+            time.sleep(.05)
         self.force.set()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        forced_deadline = time.monotonic() + 2
+        while self.running and time.monotonic() < forced_deadline:
+            time.sleep(.05)
+        if self.running or self.thread.is_alive():
+            raise TimeoutError("后台任务未在停机时限内退出")
         self.pool.shutdown(wait=True)

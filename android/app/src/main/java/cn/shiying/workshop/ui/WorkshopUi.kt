@@ -3,12 +3,14 @@ package cn.shiying.workshop.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -37,6 +39,7 @@ fun WorkshopUi(model: WorkshopViewModel, paste: () -> Unit, pickMedia: () -> Uni
     val jobs by model.app.repo.jobs.collectAsState()
     val assets by model.app.repo.assets.collectAsState()
     val snackbars = remember { SnackbarHostState() }
+    val savedPages = rememberSaveableStateHolder()
     val epoch = model.syncEpoch()
     val paired = settings["pairDevice"]?.isNotBlank() == true
     LaunchedEffect(model.page, windowFocused, settings["clipboardDetect"]) {
@@ -51,15 +54,18 @@ fun WorkshopUi(model: WorkshopViewModel, paste: () -> Unit, pickMedia: () -> Uni
         if (model.page == Page.Queue) model.observeComputer(settings["pairDevice"], epoch)
     }
     BackHandler(enabled = model.page != Page.Home) { model.page = Page.Home }
-    val destinations = listOf(Page.Home to R.drawable.ic_home, Page.Queue to R.drawable.ic_queue,
+    val destinations = listOf(Page.Home to R.drawable.ic_home, Page.Convert to R.drawable.ic_convert,
+        Page.Queue to R.drawable.ic_queue,
         Page.Library to R.drawable.ic_library, Page.Settings to R.drawable.ic_settings)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 720.dp
         Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
             topBar = {
-                if (model.page == Page.Preview) TopAppBar(title = { Text(model.page.label) },
+                val barColors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+                if (model.page == Page.Preview) TopAppBar(title = { Text(model.page.label) }, colors = barColors,
                     navigationIcon = { TextButton(onClick = { model.page = Page.Home }) { Text("返回") } })
-                else TopAppBar(title = { Text(if (model.page == Page.Home) "拾影工坊" else model.page.label) })
+                else TopAppBar(title = { Text(if (model.page == Page.Home) "拾影工坊" else model.page.label) }, colors = barColors)
             },
             snackbarHost = { SnackbarHost(snackbars) },
             bottomBar = {
@@ -78,14 +84,15 @@ fun WorkshopUi(model: WorkshopViewModel, paste: () -> Unit, pickMedia: () -> Uni
                 }
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     val modifier = Modifier.widthIn(max = 720.dp).fillMaxSize()
-                    when (model.page) {
-                        Page.Home -> ScrollBody(modifier) { HomeScreen(model, settings, paste, pickMedia) }
-                        Page.Preview -> PreviewScreen(model, paired, modifier)
-                        Page.Queue -> QueueScreen(model, jobs, paired, localAction, modifier)
-                        Page.Library -> LibraryScreen(model, assets, settings, paired, open,
-                            queryOpenApps, assetDirectory, openDirectory, share, modifier)
-                        Page.Settings -> ScrollBody(modifier) {
-                            SettingsScreen(model, settings, pickCookies, scan, pickFolder, queryOpenApps)
+                    savedPages.SaveableStateProvider(model.page.name) {
+                        when (model.page) {
+                            Page.Home -> ScrollBody(modifier) { HomeScreen(model, settings, paste) }
+                            Page.Convert -> ConvertScreen(model, pickMedia, modifier)
+                            Page.Preview -> key(model.preview.firstOrNull()?.key) { PreviewScreen(model, paired, modifier) }
+                            Page.Queue -> QueueScreen(model, jobs, assets, paired, localAction, modifier)
+                            Page.Library -> LibraryScreen(model, assets, settings, paired, open,
+                                queryOpenApps, assetDirectory, openDirectory, share, modifier)
+                            Page.Settings -> SettingsScreen(model, settings, pickCookies, scan, pickFolder, queryOpenApps, modifier)
                         }
                     }
                 }
@@ -142,8 +149,11 @@ fun ScrollBody(modifier: Modifier, content: @Composable ColumnScope.() -> Unit) 
 }
 
 @Composable
-fun SectionCard(content: @Composable ColumnScope.() -> Unit) {
-    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+fun SectionCard(highlighted: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    OutlinedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large,
+        border = BorderStroke(if (highlighted) 2.dp else 1.dp, if (highlighted) colors.primary else colors.outlineVariant),
+        colors = CardDefaults.outlinedCardColors(containerColor = if (highlighted) colors.primaryContainer else colors.surface)) {
         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(9.dp), content = content)
     }
 }
@@ -216,6 +226,7 @@ internal fun DiagnosticButton(diagnostic: Diagnostic?, label: String = "查看�
 fun ChoiceField(label: String, options: List<Pair<String?, String>>, selected: String?,
     onSelect: (String?) -> Unit, enabled: Boolean = true) {
     var expanded by remember { mutableStateOf(false) }
+    LaunchedEffect(enabled) { if (!enabled) expanded = false }
     Box {
         OutlinedButton(onClick = { expanded = true }, enabled = enabled && options.size > 1) {
             Text(label + " · " + (options.firstOrNull { it.first == selected }?.second ?: "请选择"))

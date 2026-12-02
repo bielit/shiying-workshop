@@ -14,6 +14,7 @@ import cn.shiying.workshop.folderSegments
 import cn.shiying.workshop.publicDownloadPath
 import cn.shiying.workshop.WorkshopException
 import cn.shiying.workshop.newId
+import cn.shiying.workshop.isUuid
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -24,17 +25,17 @@ class MediaPublisher(private val context: Context, private val repo: TaskReposit
     private val resolver = context.contentResolver
     private val inputs = File(context.noBackupFilesDir, "shiying_inputs")
 
-    fun stage(uri: Uri, keepPermission: Boolean): Pair<String, File> {
-        if (keepPermission) runCatching {
-            resolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val details = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+    fun inputName(uri: Uri): String = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME),
+        null, null, null)?.use { if (it.moveToFirst()) safeName(it.getString(0).orEmpty()) else null }
+        ?.takeIf { it.isNotBlank() } ?: "本机文件"
+
+    fun stage(uri: Uri, name: String, check: () -> Unit): File {
+        val sizeHint = resolver.query(uri, arrayOf(OpenableColumns.SIZE),
             null, null, null)?.use {
-            if (it.moveToFirst()) it.getString(0).orEmpty() to (if (it.isNull(1)) 0L else it.getLong(1)) else null
+            if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else 0L
         }
-        val name = safeName(details?.first.orEmpty()).ifBlank { "本机媒体" }
         val extension = name.substringAfterLast('.', "").takeIf { it.matches(Regex("[a-zA-Z0-9]{1,12}")) }.orEmpty()
-        if (details != null && details.second > context.noBackupFilesDir.usableSpace) {
+        if (sizeHint != null && sizeHint > context.noBackupFilesDir.usableSpace) {
             throw WorkshopException("手机剩余空间不够，请腾出空间后再选。")
         }
         inputs.mkdirs()
@@ -42,12 +43,32 @@ class MediaPublisher(private val context: Context, private val repo: TaskReposit
         val file = File(inputs, if (extension.isEmpty()) id else "$id.$extension")
         try {
             val input = resolver.openInputStream(uri) ?: throw WorkshopException("系统没有给应用读取这个文件的权限。")
-            val size = input.use { stream -> file.outputStream().use { stream.copyTo(it) } }
+            val size = input.use { stream ->
+                file.outputStream().use { output ->
+                    val buffer = ByteArray(256 * 1024)
+                    var total = 0L
+                    while (true) {
+                        check()
+                        val read = stream.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        total += read
+                    }
+                    total
+                }
+            }
             if (size <= 0) throw WorkshopException("这个媒体文件是空的。")
-            return name to file
+            return file
         } catch (e: Exception) {
             file.delete()
             throw e
+        }
+    }
+
+    fun discardInput(path: String?) {
+        val file = path?.let(::File) ?: return
+        if (file.parentFile == inputs && isUuid(file.name.substringBefore('.')) && file.canonicalFile == file) {
+            file.delete()
         }
     }
 
@@ -336,16 +357,26 @@ class MediaPublisher(private val context: Context, private val repo: TaskReposit
             return size to digest.digest().joinToString("") { "%02x".format(it) }
         }
 
-        fun mime(extension: String): String = when (extension.lowercase()) {
-            "mp4" -> "video/mp4"
+        fun mime(extension: String, audioOnly: Boolean = false): String = when (extension.lowercase()) {
+            "mp4", "m4v" -> if (audioOnly) "audio/mp4" else "video/mp4"
             "mkv" -> "video/x-matroska"
+            "mka" -> "audio/x-matroska"
             "m4a" -> "audio/mp4"
             "mp3" -> "audio/mpeg"
+            "aac" -> "audio/aac"
+            "wav" -> "audio/wav"
+            "flac" -> "audio/flac"
+            "ogg" -> if (audioOnly) "audio/ogg" else "video/ogg"
+            "opus" -> "audio/ogg"
+            "aiff", "aif" -> "audio/x-aiff"
+            "mov" -> if (audioOnly) "audio/quicktime" else "video/quicktime"
+            "avi" -> "video/x-msvideo"
+            "ts" -> "video/mp2t"
             "gif" -> "image/gif"
             "jpg", "jpeg" -> "image/jpeg"
             "png" -> "image/png"
             "webp" -> "image/webp"
-            "webm" -> "video/webm"
+            "webm" -> if (audioOnly) "audio/webm" else "video/webm"
             else -> throw WorkshopException("不知道这种文件该存到哪里。")
         }
     }

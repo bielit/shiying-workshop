@@ -6,6 +6,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$workspace = Split-Path -Parent $project
+$product = Get-Content -LiteralPath (Join-Path $workspace 'version.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($product.version -isnot [string] -or $product.version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or
+    $product.versionCode -isnot [int] -or $product.versionCode -lt 1) {
+    throw 'version.json 中的 version 或 versionCode 无效。'
+}
+# Certificate SHA-256 of the original signed release APK.
+$releaseSigner = 'd7b2b44ece184d894d704fbc15b574ca3d08b29da85bd8e62d18daabc465f89c'
 $sdk = $env:ANDROID_HOME
 if ([string]::IsNullOrWhiteSpace($sdk)) { $sdk = $env:ANDROID_SDK_ROOT }
 if ([string]::IsNullOrWhiteSpace($sdk)) { $sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
@@ -19,12 +27,20 @@ $reportPath = Join-Path $evidence 'verify-apk.json'
 $checks = New-Object 'System.Collections.Generic.List[object]'
 $report = [ordered]@{
     runId = $runId; apk = $Apk; sizeBytes = $null; sha256 = $null
+    versionName = $null; versionCode = $null; signerSha256 = $null
     packageName = $null; minSdk = $null; targetSdk = $null; abiMode = $Abi; abis = @(); passed = $false
     checks = $checks; tools = [ordered]@{}
 }
 
 function Add-Check([string]$Name, [bool]$Passed, [string]$Detail = '') {
     $checks.Add([pscustomobject]@{ name = $Name; passed = $Passed; detail = $Detail })
+}
+
+function Find-ManifestElements([string]$Tree, [int]$Indent, [string]$Name) {
+    $space = ' ' * $Indent
+    $child = $space + '  '
+    $pattern = "(?m)^${space}E: $Name\s+\(line=[0-9]+\)\r?\n(?:^$child[^\r\n]*\r?\n?)*"
+    [regex]::Matches($Tree, $pattern) | ForEach-Object Value
 }
 
 function Invoke-ApkTool([string]$Name, [string]$Command, [string[]]$ToolArgs) {
@@ -58,45 +74,50 @@ try {
         $report.apk = $Apk
         $report.sizeBytes = $file.Length
         $report.sha256 = (Get-FileHash -LiteralPath $Apk -Algorithm SHA256).Hash.ToLowerInvariant()
-        $null = Invoke-ApkTool '签名验证' (Join-Path $tools 'apksigner.bat') @('verify','--verbose','--print-certs',$Apk)
+        $signature = Invoke-ApkTool '签名验证' (Join-Path $tools 'apksigner.bat') @('verify','--verbose','--print-certs',$Apk)
+        $signers = @([regex]::Matches($signature, '(?m)^Signer #[0-9]+ certificate SHA-256 digest: ([a-fA-F0-9]{64})\r?$') |
+            ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() })
+        $report.signerSha256 = $signers -join ', '
         $badging = Invoke-ApkTool '读取 APK 信息' (Join-Path $tools 'aapt.exe') @('dump','badging',$Apk)
         $null = Invoke-ApkTool 'ZIP 对齐检查' (Join-Path $tools 'zipalign.exe') @('-c','-P','16','-v','4',$Apk)
 
-        $analyzer = Join-Path $sdk 'cmdline-tools\latest\bin\apkanalyzer.bat'
-        if (!(Test-Path -LiteralPath $analyzer -PathType Leaf)) {
-            $found = Get-ChildItem -LiteralPath (Join-Path $sdk 'cmdline-tools') -Directory -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTimeUtc -Descending | ForEach-Object {
-                    $candidate = Join-Path $_.FullName 'bin\apkanalyzer.bat'
-                    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate }
-                } | Select-Object -First 1
-            if ($found) { $analyzer = $found }
-        }
-        $manifestText = Invoke-ApkTool '读取合并清单' $analyzer @('manifest','print',$Apk)
+        $manifestTree = Invoke-ApkTool '读取合并清单' (Join-Path $tools 'aapt.exe') @('dump','xmltree',$Apk,'AndroidManifest.xml')
         $abis = @('arm64-v8a')
         if ($Abi -eq 'universal') { $abis += @('armeabi-v7a','x86_64','x86') }
         $report.packageName = [regex]::Match($badging, "(?m)^package: name='([^']+)'").Groups[1].Value
+        $report.versionName = [regex]::Match($badging, "(?m)^package:[^\r\n]* versionName='([^']*)'").Groups[1].Value
+        $report.versionCode = [regex]::Match($badging, "(?m)^package:[^\r\n]* versionCode='([0-9]+)'").Groups[1].Value
         $report.minSdk = [regex]::Match($badging, "(?m)^sdkVersion:'([0-9]+)'").Groups[1].Value
         $report.targetSdk = [regex]::Match($badging, "(?m)^targetSdkVersion:'([0-9]+)'").Groups[1].Value
         $abiLine = [regex]::Match($badging, '(?m)^native-code:[^\r\n]*').Value
         $report.abis = @([regex]::Matches($abiLine, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
         Add-Check '应用包名' ($report.packageName -in @('cn.shiying.workshop','cn.shiying.workshop.debug')) $report.packageName
+        Add-Check '应用版本名称' ($report.versionName -ceq $product.version) $report.versionName
+        Add-Check '应用版本代码' ($report.versionCode -eq [string]$product.versionCode) $report.versionCode
+        if ($report.packageName -eq 'cn.shiying.workshop') {
+            Add-Check '正式发布仅限 arm64' ($Abi -eq 'arm64') $Abi
+            Add-Check '与原发布证书一致' ($signers.Count -eq 1 -and $signers[0] -ceq $releaseSigner) $report.signerSha256
+        }
         Add-Check '最低 Android API 29' ($report.minSdk -eq '29') $report.minSdk
         Add-Check '目标 Android API 36' ($report.targetSdk -eq '36') $report.targetSdk
         $exactAbis = $report.abis.Count -eq $abis.Count -and @(Compare-Object $abis $report.abis).Count -eq 0
         Add-Check "ABI 范围（$Abi）" $exactAbis ($report.abis -join ', ')
 
-        try {
-            [xml]$manifest = $manifestText
-            $ns = New-Object System.Xml.XmlNamespaceManager($manifest.NameTable)
-            $ns.AddNamespace('a','http://schemas.android.com/apk/res/android')
-            $native = $manifest.SelectSingleNode('/manifest/application/@a:extractNativeLibs', $ns)
-            Add-Check '安装时提取原生库' ($null -ne $native -and $native.Value -eq 'true')
-            $share = $manifest.SelectSingleNode("/manifest/application/activity/intent-filter[action[@a:name='android.intent.action.SEND'] and category[@a:name='android.intent.category.DEFAULT'] and data[@a:mimeType='text/plain']]", $ns)
-            Add-Check 'ACTION_SEND 文本分享入口' ($null -ne $share)
-            $service = @($manifest.SelectNodes('/manifest/application/service/@a:name', $ns) |
-                Where-Object { $_.Value -match '(^|\.)MediaTaskService$' })
-            Add-Check 'MediaTaskService 已注册' ($service.Count -eq 1)
-        } catch { Add-Check '解析合并清单' $false $_.Exception.Message }
+        $application = @(Find-ManifestElements $manifestTree 4 'application')
+        if ($application.Count -ne 1) { throw '清单中缺少唯一的 application 节点。' }
+        Add-Check '安装时提取原生库' ($application[0] -match '(?m)^ {6}A: android:extractNativeLibs\(0x[0-9a-f]+\)=\(type 0x12\)0xffffffff\r?$')
+        $share = @(Find-ManifestElements $application[0] 6 'activity' | ForEach-Object {
+            Find-ManifestElements $_ 8 'intent-filter'
+        } | Where-Object {
+            $_ -match '(?m)^ {10}E: action[^\r\n]*\r?\n {12}A: android:name\([^)]*\)="android\.intent\.action\.SEND"' -and
+            $_ -match '(?m)^ {10}E: category[^\r\n]*\r?\n {12}A: android:name\([^)]*\)="android\.intent\.category\.DEFAULT"' -and
+            $_ -match '(?m)^ {10}E: data[^\r\n]*\r?\n {12}A: android:mimeType\([^)]*\)="text/plain"'
+        })
+        Add-Check 'ACTION_SEND 文本分享入口' ($share.Count -gt 0)
+        $service = @(Find-ManifestElements $application[0] 6 'service' | Where-Object {
+            $_ -match '(?m)^ {8}A: android:name\([^)]*\)="(?:[^"\r\n]*\.)?MediaTaskService"'
+        })
+        Add-Check 'MediaTaskService 已注册' ($service.Count -eq 1)
 
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = [IO.Compression.ZipFile]::OpenRead($Apk)

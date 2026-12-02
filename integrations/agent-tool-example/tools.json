@@ -1,0 +1,51 @@
+[
+  {
+    "name": "inspect",
+    "description": "解析链接并读取标题、时长及候选条目。",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": {"type": "string", "format": "uri", "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://", "maxLength": 8192},
+        "sourceType": {"type": "string", "enum": ["media", "file"], "default": "media"},
+        "callerId": {"type": "string", "minLength": 1, "maxLength": 80},
+        "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 15, "default": 5}
+      }
+    }
+  },
+  {
+    "name": "deliver",
+    "description": "提交交付订单。普通文件使用 sourceType=file，并省略 mediaId 和 presetId。",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": {"type": "string", "format": "uri", "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://", "maxLength": 8192},
+        "sourceType": {"type": "string", "enum": ["media", "file"], "default": "media"},
+        "callerId": {"type": "string", "minLength": 1, "maxLength": 80},
+        "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 15, "default": 0},
+        "mediaId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "presetId": {"type": "string", "enum": ["mp4_hd", "mp4_chat", "audio_mp3", "audio_m4a", "gif_clip", "source_copy"]},
+        "maxSizeMb": {"type": "integer", "minimum": 10, "maximum": 500},
+        "idempotencyKey": {"type": "string", "format": "uuid"}
+      },
+      "if": {"required": ["sourceType"], "properties": {"sourceType": {"const": "file"}}},
+      "then": {"not": {"anyOf": [{"required": ["mediaId"]}, {"required": ["presetId"]}]}}
+    }
+  },
+  {
+    "name": "job",
+    "description": "查询或取消当前会话的订单。",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job_id"],
+      "properties": {
+        "job_id": {"type": "string", "format": "uuid"},
+        "action": {"type": "string", "enum": ["status", "cancel"], "default": "status"}
+      }
+    }
+  }
+]

@@ -1,19 +1,26 @@
 """One serialized SQLite writer with durable job and publish transitions."""
 import json
+import os
 import sqlite3
+import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 
 from shared.engine.download import digest
 
+from .automation import SCHEMA
+
 ACTIVE = ("probing", "downloading", "converting", "publishing", "pausing", "cancelling", "waiting_convert")
 READY = ("queued", "retry_wait")
 HISTORY_LIMIT = 20
+SOURCE = "CASE WHEN a.id IS NOT NULL THEN 'automation' WHEN b.device IS NOT NULL THEN 'lan' ELSE 'desktop' END"
 FINISHED = ("completed", "cancelled", "failed")
+PREVIEW_OPERATIONS = ("probe_url", "probe_file", "probe_local")
+PARSE_OPERATIONS = (*PREVIEW_OPERATIONS, "test_connection")
 JOB_SCHEMA_KEYS = ("jobId", "attempt", "batchId", "sourceId", "mediaId", "presetId",
                    "advanced", "state", "stage", "receivedBytes", "totalBytes", "percent",
                    "errorCode", "assetIds", "updatedAt", "videoId", "audioId", "cover")
@@ -32,12 +39,12 @@ def dump(value):
 
 
 def preview_snapshot(item):
-    fields = ("id", "title", "index", "durationMs", "selected", "label",
-              "defaultVideo", "defaultAudio", "localCover")
+    fields = ("id", "title", "author", "index", "durationMs", "selected", "label",
+              "defaultVideo", "defaultAudio", "localCover", "sourceExt")
     snapshot = {key: item[key] for key in fields if key in item}
     for key, allowed in (
-        ("qualities", ("id", "width", "height", "fps", "hasAudio")),
-        ("audioTracks", ("id", "language", "name", "channels", "kbps", "embedded")),
+        ("qualities", ("id", "width", "height", "fps", "hasAudio", "estimatedBytes", "ext", "vcodec", "acodec")),
+        ("audioTracks", ("id", "language", "name", "channels", "kbps", "embedded", "ext", "acodec")),
     ):
         snapshot[key] = [{name: track[name] for name in allowed if name in track}
                          for track in item.get(key, ())]
@@ -54,12 +61,25 @@ class Repository:
         self.seal, self.unseal = seal, unseal
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=5)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=5000")
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3):
+        if version not in (0, 1, 2, 3, 4):
+            self.db.close()
             raise ValueError("任务记录版本不兼容，请更新拾影工坊")
+        try:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            if version < 3:
+                self._legacy_schema()
+            if version < 4:
+                self._migrate_automation(Path(path))
+            with self.write() as db:
+                db.execute("CREATE TABLE IF NOT EXISTS home_outcome (slot INTEGER PRIMARY KEY, job TEXT NOT NULL)")
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _legacy_schema(self):
         self.db.executescript("""
             BEGIN;
             CREATE TABLE IF NOT EXISTS devices (
@@ -101,7 +121,7 @@ class Repository:
             CREATE INDEX IF NOT EXISTS events_device ON events(device,seq);
             COMMIT;
         """)
-        if version < 3:
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < 3:
             with self.write() as db:
                 db.execute("BEGIN")
                 if "category" not in {row[1] for row in db.execute("PRAGMA table_info(assets)")}:
@@ -121,6 +141,30 @@ class Repository:
                 db.execute("DROP TABLE assets")
                 db.execute("ALTER TABLE assets_v3 RENAME TO assets")
                 db.execute("PRAGMA user_version=3")
+
+    def _migrate_automation(self, path):
+        with self.write() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("PRAGMA user_version").fetchone()[0] == 4:
+                return
+            # The writer prevents other commits while a separate read connection backs up v3.
+            fd, name = tempfile.mkstemp(prefix=path.name + ".v3-", suffix=".backup", dir=path.parent)
+            os.close(fd)
+            backup = Path(name)
+            try:
+                with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(backup)) as target:
+                    source.backup(target)
+                    target.execute("PRAGMA journal_mode=DELETE")
+                    if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                        raise sqlite3.DatabaseError("SQLite backup integrity check failed")
+            except BaseException:
+                backup.unlink(missing_ok=True)
+                raise
+            for statement in SCHEMA:
+                db.execute(statement)
+            if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise sqlite3.IntegrityError("SQLite migration foreign key check failed")
+            db.execute("PRAGMA user_version=4")
 
     @contextmanager
     def write(self):
@@ -153,17 +197,25 @@ class Repository:
                     if old["request_hash"] != request_hash:
                         raise Conflict
                     return self._receipt(db, old["id"])
-            batch = uid()
-            db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?)",
-                       (batch, device, idem, request_hash, dump(options), utc()))
-            for kind, label, ref in inputs:
-                source = uid()
-                db.execute("INSERT INTO sources(id,batch,kind,label,reference) VALUES (?,?,?,?,?)",
-                           (source, batch, kind, label, self.seal(ref)))
-                operation = {"url": "probe_url", "local": "probe_local", "connection": "test_connection",
-                             "file": "probe_file"}[kind]
-                self._insert_job(db, source, "", "preview", operation, options | {"title": label})
-            return self._receipt(db, batch)
+            batch = self.insert_batch(db, options, device, idem, request_hash)
+            return self.insert_inputs(db, batch, inputs, options)
+
+    @staticmethod
+    def insert_batch(db, options, device=None, idem=None, request_hash=None):
+        batch = uid()
+        db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?)",
+                   (batch, device, idem, request_hash, dump(options), utc()))
+        return batch
+
+    def insert_inputs(self, db, batch, inputs, options):
+        for kind, label, ref in inputs:
+            source = uid()
+            db.execute("INSERT INTO sources(id,batch,kind,label,reference) VALUES (?,?,?,?,?)",
+                       (source, batch, kind, label, self.seal(ref)))
+            operation = {"url": "probe_url", "local": "probe_local", "connection": "test_connection",
+                         "file": "probe_file"}[kind]
+            self._insert_job(db, source, "", "preview", operation, options | {"title": label})
+        return self._receipt(db, batch)
 
     @staticmethod
     def _receipt(db, batch):
@@ -189,8 +241,9 @@ class Repository:
                 self._insert_job(db, source, media, uid(), operation, options)
 
     def job(self, job):
-        row = self.one("""SELECT j.*,s.batch,s.kind,s.reference,s.label,b.device
+        row = self.one(f"""SELECT j.*,s.batch,s.kind,s.reference,s.label,b.device,{SOURCE} AS origin
             FROM jobs j JOIN sources s ON s.id=j.source JOIN batches b ON b.id=s.batch
+            LEFT JOIN auto_runs a ON a.batch_id=b.id
             WHERE j.id=?""", (job,))
         if row:
             row["options"] = json.loads(row["options"])
@@ -204,8 +257,13 @@ class Repository:
         return self.rows("""SELECT id,operation FROM jobs
             WHERE state IN ('queued','retry_wait') AND next_at<=? ORDER BY rowid""", (time.time(),))
 
-    def claim(self, job, state):
+    def claim(self, job, state, gate=None):
         with self.write() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self.job(job)
+            if (not row or row["state"] not in READY or row["next_at"] > time.time()
+                    or gate is not None and not gate(db, row)):
+                return None
             hits = db.execute("""UPDATE jobs SET state=?,stage=?,attempt=attempt+1,version=version+1,
                 details='{}',updated=? WHERE id=? AND state IN ('queued','retry_wait') AND next_at<=?""",
                               (state, state, utc(), job, time.time())).rowcount
@@ -232,6 +290,9 @@ class Repository:
                         row["retries"] if retries is None else retries,
                         row["next_at"] if next_at is None else next_at, utc(), job))
             self._event(db, job)
+            if (state in ("completed", "failed") and row["origin"] == "desktop"
+                    and row["operation"] in PREVIEW_OPERATIONS):
+                db.execute("INSERT OR REPLACE INTO home_outcome VALUES (1, ?)", (job,))
             return True
 
     def action(self, job, action, device=None):
@@ -285,14 +346,17 @@ class Repository:
     def metadata(self, row, items, children=()):
         with self.write() as db:
             db.execute("UPDATE sources SET summary=? WHERE id=?", (dump({"count": len(items)}), row["source"]))
-            if row["operation"] == "probe_url" and not row["device"] and items:
+            if row["operation"] == "probe_url" and row["origin"] == "desktop" and items:
                 snapshots = [preview_snapshot(item) for item in items]
                 db.execute("""INSERT INTO parse_history VALUES (?,?,?,?,?) ON CONFLICT(source)
                     DO UPDATE SET title=excluded.title, item_count=excluded.item_count,
                                   items=excluded.items, created=excluded.created""",
                            (row["source"], snapshots[0]["title"], len(snapshots), dump(snapshots), utc()))
                 db.execute("""DELETE FROM parse_history WHERE source IN
-                    (SELECT source FROM parse_history ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET ?)""",
+                    (SELECT h.source FROM parse_history h JOIN sources s ON s.id=h.source
+                     JOIN batches b ON b.id=s.batch LEFT JOIN auto_runs a ON a.batch_id=b.id
+                     WHERE b.device IS NULL AND a.id IS NULL
+                     ORDER BY h.created DESC, h.rowid DESC LIMIT -1 OFFSET ?)""",
                            (HISTORY_LIMIT,))
             for item, options in children:
                 self._insert_job(db, row["source"], item["id"], "phone",
@@ -300,11 +364,15 @@ class Repository:
 
     def recent_parses(self):
         return self.rows("""SELECT h.source, h.title, h.item_count, h.created, s.label
-            FROM parse_history h JOIN sources s ON s.id=h.source ORDER BY h.created DESC, h.rowid DESC""")
+            FROM parse_history h JOIN sources s ON s.id=h.source JOIN batches b ON b.id=s.batch
+            LEFT JOIN auto_runs a ON a.batch_id=b.id WHERE b.device IS NULL AND a.id IS NULL
+            ORDER BY h.created DESC, h.rowid DESC LIMIT 20""")
 
     def parsed_source(self, source):
         row = self.one("""SELECT h.items,s.label,s.reference FROM parse_history h
-            JOIN sources s ON s.id=h.source WHERE h.source=?""", (source,))
+            JOIN sources s ON s.id=h.source JOIN batches b ON b.id=s.batch
+            LEFT JOIN auto_runs a ON a.batch_id=b.id
+            WHERE h.source=? AND b.device IS NULL AND a.id IS NULL""", (source,))
         if row:
             row["items"] = json.loads(row["items"])
         return row
@@ -343,8 +411,9 @@ class Repository:
                 with self.write() as db:
                     db.execute("UPDATE assets SET status='missing' WHERE id=?", (row["id"],))
         for row in self.rows("""SELECT j.id,j.state,j.attempt,c.data
-            FROM jobs j LEFT JOIN checkpoints c ON c.job=j.id
-            WHERE j.state IN ('probing','downloading','converting','publishing','pausing','cancelling','waiting_convert')"""):
+            FROM jobs j JOIN sources s ON s.id=j.source LEFT JOIN checkpoints c ON c.job=j.id
+            LEFT JOIN auto_runs a ON a.batch_id=s.batch WHERE a.id IS NULL
+            AND j.state IN ('probing','downloading','converting','publishing','pausing','cancelling','waiting_convert')"""):
             checkpoint = json.loads(row["data"] or "{}")
             intent = checkpoint.get("publish")
             try:
@@ -377,11 +446,27 @@ class Repository:
             return [self.job(item["id"]) for item in ids]
 
     def latest_preview_error(self):
-        row = self.one("""SELECT j.state,j.details FROM jobs j
+        outcome = self.one("SELECT job FROM home_outcome WHERE slot=1")
+        if outcome:
+            row = self.job(outcome["job"])
+            return self.preview_failure(row)
+        # Recover the latest outcome for databases written before it was recorded separately.
+        row = self.one("""SELECT j.id,j.version,j.state,j.details,j.updated FROM jobs j
             JOIN sources s ON j.source=s.id JOIN batches b ON s.batch=b.id
-            WHERE j.operation='probe_url' AND b.device IS NULL AND j.state IN ('completed','failed')
-            ORDER BY j.updated DESC,j.rowid DESC LIMIT 1""")
-        return json.loads(row["details"]) if row and row["state"] == "failed" else {}
+            LEFT JOIN auto_runs a ON a.batch_id=b.id
+            WHERE j.operation IN (?,?,?) AND b.device IS NULL AND a.id IS NULL AND j.state IN ('completed','failed')
+            ORDER BY j.updated DESC,j.rowid DESC LIMIT 1""", PREVIEW_OPERATIONS)
+        history = self.recent_parses()
+        if row and (not history or row["updated"] >= history[0]["created"]):
+            row["details"] = json.loads(row["details"])
+            return self.preview_failure(row)
+        return {}
+
+    @staticmethod
+    def preview_failure(row):
+        if row and row["state"] == "failed":
+            return row["details"] | {"jobId": row["id"], "version": row["version"]}
+        return {}
 
     def assets(self, category=None):
         if category is None:

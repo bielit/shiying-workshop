@@ -4,7 +4,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 5) {
+class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 6) {
     init { setWriteAheadLoggingEnabled(true) }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -31,10 +31,11 @@ class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 
             batch_id TEXT, fingerprint TEXT NOT NULL, created INTEGER NOT NULL)""")
         createDiagnosticTable(db)
         createHistoryTable(db)
+        addHistoryOutcomes(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        require(oldVersion in 1..4 && newVersion in 2..5 && oldVersion < newVersion)
+        require(oldVersion in 1..5 && newVersion in 2..6 && oldVersion < newVersion)
         if (oldVersion < 2) createDiagnosticTable(db)
         if (oldVersion < 3 && newVersion >= 3) createHistoryTable(db)
         if (oldVersion < 4 && newVersion >= 4) {
@@ -43,6 +44,7 @@ class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 
             db.execSQL("ALTER TABLE assets ADD COLUMN display_folder TEXT")
         }
         if (oldVersion < 5 && newVersion >= 5) db.execSQL("ALTER TABLE assets ADD COLUMN folder_uri TEXT")
+        if (oldVersion < 6 && newVersion >= 6) addHistoryOutcomes(db)
     }
 
     fun deleteJob(db: SQLiteDatabase, jobId: String) {
@@ -58,5 +60,11 @@ class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 
 
     private fun createDiagnosticTable(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE recent_diagnostic(id INTEGER PRIMARY KEY CHECK(id=1), details TEXT NOT NULL)")
+    }
+
+    private fun addHistoryOutcomes(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE parse_history ADD COLUMN kind TEXT NOT NULL DEFAULT 'probe_url'")
+        db.execSQL("ALTER TABLE parse_history ADD COLUMN state TEXT NOT NULL DEFAULT 'completed'")
+        db.execSQL("ALTER TABLE parse_history ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
     }
 }

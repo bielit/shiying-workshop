@@ -1,13 +1,20 @@
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QMainWindow, QMessageBox, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu,
+                               QMessageBox, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
+from shared.engine.runtime_paths import bundled
 
 from ..repository import ACTIVE, READY
 from .common import button, label, message
+from .convert import ConvertView
 from .lan_view import LanView
 from .library import Library
 from .preview import Preview
 from .queue import QueueView
 from .settings import MODES, SettingsView
+
+NAVIGATION = (("首页抓取", "download"), ("格式转换", "convert"), ("任务队列", "queue"),
+              ("成品库", "folder"), ("手机联动", "phone"), ("设置", "settings"))
 
 
 class Window(QMainWindow):
@@ -15,6 +22,8 @@ class Window(QMainWindow):
         super().__init__()
         self.ctrl = controller
         self.repair = False
+        self.exiting = False
+        self.tray = None
         self.setWindowTitle("拾影工坊")
         self.resize(1110, 820)
         self.setMinimumSize(795, 610)
@@ -24,22 +33,38 @@ class Window(QMainWindow):
         shell.setSpacing(0)
         rail = QFrame()
         rail.setObjectName("rail")
-        rail.setFixedWidth(164)
+        rail.setFixedWidth(196)
         nav = QVBoxLayout(rail)
-        nav.setContentsMargins(14, 24, 14, 16)
-        nav.setSpacing(7)
-        nav.addWidget(label("拾影工坊", "brand"))
-        nav.addSpacing(20)
+        nav.setContentsMargins(13, 24, 13, 16)
+        nav.setSpacing(5)
+        brand = QHBoxLayout()
+        brand.setContentsMargins(5, 0, 0, 0)
+        brand.setSpacing(9)
+        mark = QLabel()
+        logo = QIcon(str(bundled("desktop/app/ui/app_icon.ico")))
+        mark.setPixmap(logo.pixmap(QSize(32, 32), self.devicePixelRatioF()))
+        brand.addWidget(mark, 0, Qt.AlignmentFlag.AlignTop)
+        title = QVBoxLayout()
+        title.setSpacing(3)
+        title.addWidget(label("拾影工坊", "brand"))
+        title.addWidget(label("v" + controller.snapshot["product"]["version"], "version"),
+                        0, Qt.AlignmentFlag.AlignLeft)
+        brand.addLayout(title, 1)
+        nav.addLayout(brand)
+        nav.addSpacing(19)
         shell.addWidget(rail)
         self.stack = QStackedWidget()
         self.preview = Preview(controller)
+        self.convert = ConvertView(controller)
         self.lan = LanView(controller)
-        views = (self.preview, QueueView(controller, self.reopen_parse), Library(controller, self.reconvert, self.redownload),
-                 self.lan, SettingsView(controller, self.repair_tools))
+        self.queue = QueueView(controller, self.reopen_parse, self.open_asset)
+        self.library = Library(controller, self.reconvert, self.redownload)
+        self.settings = SettingsView(controller, self.repair_tools)
+        views = (self.preview, self.convert, self.queue, self.library, self.lan, self.settings)
         self.buttons = []
-        for index, name in enumerate(("首页抓取", "任务队列", "成品库", "手机联动", "设置")):
+        for index, (name, image) in enumerate(NAVIGATION):
             self.stack.addWidget(views[index])
-            item = button(name, lambda _, i=index: self.navigate(i), "nav")
+            item = button(name, lambda _, i=index: self.navigate(i), "nav", icon=image)
             item.setCheckable(True)
             self.buttons.append(item)
             nav.addWidget(item)
@@ -52,17 +77,43 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
         controller.changed.connect(self.refresh)
+        controller.availability.connect(self.refresh)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(QApplication.windowIcon(), self)
+            self.tray.setToolTip("拾影工坊")
+            menu = QMenu(self)
+            menu.addAction("打开拾影工坊", self.activate)
+            menu.addAction("退出托盘，保留后台引擎", self.quit_gui)
+            menu.addAction("退出并停止后台引擎", self.stop_from_tray)
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(self.tray_activated)
+            self.tray.show()
+            QApplication.instance().setQuitOnLastWindowClosed(False)
         self.navigate(0)
+        controller.restore_home()
         self.refresh()
 
-    def refresh(self):
-        active = sum(row["state"] in ACTIVE + READY for row in self.ctrl.repo.snapshot())
-        self.status.setText(f"{MODES[self.ctrl.settings.get('proxyMode')]}   ·   {active} 个进行中任务")
+    def active_count(self):
+        return sum(row["state"] in ACTIVE + READY for row in self.ctrl.jobs())
+
+    def refresh(self, *_):
+        mode = MODES[self.ctrl.preferences.get("proxyMode")]
+        self.status.setText(self.ctrl.status or f"{mode}   ·   {self.active_count()} 个进行中任务")
 
     def navigate(self, index):
+        target = self.stack.widget(index)
+        if self.stack.currentWidget() is self.lan and target is not self.lan:
+            self.lan.leave()
         self.stack.setCurrentIndex(index)
         for i, item in enumerate(self.buttons):
             item.setChecked(i == index)
+        if target is self.lan:
+            self.lan.enter()
+
+    def open_asset(self, category, asset):
+        self.navigate(self.stack.indexOf(self.library))
+        if not self.library.locate(category, asset):
+            message(self, "找不到成品", "该成品记录可能已经移除。")
 
     def reopen_parse(self, source):
         if self.ctrl.reopen_parse(source):
@@ -76,19 +127,25 @@ class Window(QMainWindow):
         self.preview.open_file_link(url)
 
     def reconvert(self, path):
-        self.navigate(0)
-        self.preview.local([path])
+        self.navigate(self.stack.indexOf(self.convert))
+        self.convert.add_paths([path])
 
     def activate(self):
         if self.isMinimized():
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         self.show()
+        if self.stack.currentWidget() is self.lan:
+            self.lan.enter()
         self.raise_()
         self.activateWindow()
         self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
+    def tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.activate()
+
     def repair_tools(self):
-        if any(row["state"] in ACTIVE + READY for row in self.ctrl.repo.snapshot()):
+        if self.active_count():
             message(self, "本机工具正在使用", "请先在任务队列暂停进行中的任务，再修复本机工具。")
             return
         box = QMessageBox(self)
@@ -97,21 +154,68 @@ class Window(QMainWindow):
         go = box.addButton("修复并重新打开", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
         box.exec()
-        if box.clickedButton() == go:
+        if box.clickedButton() == go and self.stop_engine(idle_only=True):
             self.repair = True
-            self.close()
+            self.quit_gui()
+
+    def stop_engine(self, *, idle_only=False):
+        try:
+            self.ctrl.stop_engine(idle_only=idle_only)
+            return True
+        except OSError as exc:
+            message(self, "后台引擎未停止", str(exc))
+            return False
+
+    def stop_from_tray(self):
+        if self.stop_engine():
+            self.quit_gui()
+
+    def quit_gui(self):
+        self.exiting = True
+        if self.tray:
+            self.tray.hide()
+        self.close()
+        QTimer.singleShot(0, QApplication.instance().quit)
 
     def closeEvent(self, event):
-        busy = any(row["state"] in ACTIVE + READY for row in self.ctrl.repo.snapshot())
-        if busy:
+        if self.exiting:
+            event.accept()
+            return
+        mode = "background" if self.ctrl.status else self.ctrl.preferences.get("closeMode")
+        remember = False
+        if mode == "ask":
             box = QMessageBox(self)
-            box.setWindowTitle("还有任务进行中")
-            box.setText("退出前会停下当前任务，下次可在任务队列继续。")
-            pause = box.addButton("暂停并退出", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton("继续运行", QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(pause)
+            box.setWindowTitle("关闭拾影工坊")
+            box.setText(f"当前有 {self.active_count()} 个进行中任务。停止后台引擎时，正在运行的任务会暂停。")
+            stop = box.addButton("退出程序并停止后台引擎", QMessageBox.ButtonRole.AcceptRole)
+            background = box.addButton("仅关闭窗口，引擎留在后台继续接单", QMessageBox.ButtonRole.ActionRole)
+            cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            choice = QCheckBox("记住我的选择")
+            box.setCheckBox(choice)
+            box.setDefaultButton(background)
+            box.setEscapeButton(cancel)
             box.exec()
-            if box.clickedButton() != pause:
+            if box.clickedButton() not in (stop, background):
                 event.ignore()
                 return
+            mode = "stop" if box.clickedButton() == stop else "background"
+            remember = choice.isChecked()
+        if remember:
+            try:
+                self.ctrl.preferences.update(closeMode=mode)
+            except OSError:
+                message(self, "关闭偏好未保存", "请检查本机设置文件是否可写。")
+        if mode == "stop" and not self.stop_engine():
+            event.ignore()
+            return
+        if mode == "background" and self.tray:
+            if self.stack.currentWidget() is self.lan:
+                self.lan.leave()
+            self.hide()
+            event.ignore()
+            return
+        self.exiting = True
+        if self.tray:
+            self.tray.hide()
         event.accept()
+        QTimer.singleShot(0, QApplication.instance().quit)

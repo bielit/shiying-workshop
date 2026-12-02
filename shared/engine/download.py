@@ -89,6 +89,34 @@ def probe_file(url, net, headers=None):
         return file_metadata(res, False, response_length(res))
 
 
+MEDIA_SUFFIXES = frozenset((FILE_GROUPS["视频"] + " " + FILE_GROUPS["音频"]
+                            + " m3u8 mpd ts mpeg mpg m4v wma wmv opus aiff aif 3gp asf mpegts").split())
+
+
+def media_file(info, head=b""):
+    mime, ext = info["mime"].lower(), info["extension"].lower()
+    if ext in MEDIA_SUFFIXES or mime.startswith(("audio/", "video/")) or mime in (
+            "application/vnd.apple.mpegurl", "application/x-mpegurl", "application/dash+xml",
+            "application/ogg", "application/vnd.rn-realmedia", "application/x-matroska"):
+        return True
+    return (head[4:8] in (b"ftyp", b"moov", b"moof", b"mdat")
+            or head.startswith((b"\x1aE\xdf\xa3", b"ID3", b"OggS", b"fLaC", b"FLV",
+                                b"\x00\x00\x01\xba", b"\x00\x00\x01\xb3"))
+            or head.startswith(b"RIFF") and head[8:12] in (b"WAVE", b"AVI ")
+            or head.startswith(b"FORM") and head[8:12] in (b"AIFF", b"AIFC")
+            or head.lstrip(b"\xef\xbb\xbf\t\r\n ").startswith(b"#EXTM3U")
+            or b"<MPD" in head[:2048]
+            or len(head) >= 377 and head[0] == head[188] == head[376] == 0x47
+            or len(head) >= 4 and head[0] == 0xff and head[1] & 0xe0 == 0xe0)
+
+
+def sample(url, net, headers=None, limit=512 * 1024):
+    with net.open(url, headers={**request_headers(headers), "Range": f"bytes=0-{limit-1}"}, timeout=5) as res:
+        if not identity_encoding(res):
+            raise MediaError("UNSUPPORTED")
+        return res.read(limit), res.url
+
+
 class RangeIgnored(Exception):
     pass
 
@@ -150,13 +178,28 @@ def save(path, state):
 
 
 class Downloader:
-    def __init__(self, net, work, control=None, progress=None, checkpoint=None):
+    def __init__(self, net, work, control=None, progress=None, checkpoint=None,
+                 *, work_budget=None, file_limit=None, admit_file=None):
         self.net, self.root = net, Path(work).resolve()
         self.root.mkdir(parents=True,exist_ok=True)
         self.control = control or Control()
         self.progress = progress or (lambda data: None)
         self.checkpoint = checkpoint or (lambda data: None)
         self.last = 0
+        self.work_budget, self.file_limit, self.admit_file = work_budget, file_limit, admit_file
+        self.budget_lock = threading.Lock()
+        self.used = sum(p.stat().st_size for p in self.root.iterdir() if p.is_file()) if work_budget else 0
+
+    def _space(self, size):
+        if self.work_budget is not None:
+            with self.budget_lock:
+                if self.used + size > self.work_budget:
+                    raise MediaError("TEMP_FULL")
+                self.used += size
+
+    def _file_size(self, size):
+        if self.file_limit is not None and size is not None and size > self.file_limit:
+            raise MediaError("FILE_TOO_LARGE")
 
     def _report(self, count, total, start, initial, force=False, threads=1):
         now = time.monotonic()
@@ -184,6 +227,7 @@ class Downloader:
         state = read_state(statepath)
         old = self._file(state)
         if reuse and old and state.get("sha256") and digest(old)==state["sha256"]:
+            self._file_size(old.stat().st_size)
             return {"path":str(old),"sizeBytes":old.stat().st_size,"sha256":state["sha256"]}
         offset = old.stat().st_size if old else 0
         validator = state.get("etag") or (state.get("modified") if state.get("total") else None)
@@ -216,6 +260,7 @@ class Downloader:
             offset = offset if resume else 0
             length = response_length(res)
             total = length + offset if length is not None else (int(match[3]) if resume else None)
+            self._file_size(total)
             if info is not None and not self._same_representation(res, info, total):
                 raise MediaError("SOURCE_CHANGED")
             if resume and total!=int(match[3]):
@@ -233,10 +278,14 @@ class Downloader:
                         block = res.read(BLOCK)
                         if not block:
                             break
+                        self._file_size(count + len(block))
+                        if self.admit_file and not count:
+                            self.admit_file(file_metadata(res, False, total), block)
                         if media and not count:
                             check_mp4(block)
                             if block.lstrip().startswith((b"#EXTM3U",b"<?xml",b"<MPD")):
                                 raise MediaError("DAMAGED")
+                        self._space(len(block))
                         dst.write(block)
                         count += len(block)
                         self._report(count,total,start,offset)
@@ -294,18 +343,20 @@ class Downloader:
                 self.control.event.wait(min(.25 * 2**failure, 8))
 
     def multi_direct(self, url, name, threads=8, max_retries=5, *, headers=None, media=False,
-                     expected_filename=None):
+                     expected_filename=None, probed=None):
         if not 1 <= threads <= 16 or not 0 <= max_retries <= 10:
             raise MediaError("PARAMETER")
         self.last = 0
         headers = request_headers(headers)
-        info = self._retry(lambda: probe_file(url, self.net, headers), max_retries)
+        info = probed if probed is not None else self._retry(lambda: probe_file(url, self.net, headers), max_retries)
+        self._file_size(info["sizeBytes"])
         self.control.check()
         if expected_filename is not None and expected_filename != info["filename"]:
             raise MediaError("SOURCE_CHANGED")
         identity = key(json.dumps([url, name, media, headers, info["etag"], info["lastModified"],
                                    info["sizeBytes"]], sort_keys=True))
-        if threads > 1 and info["supportsMultiThread"]:
+        if threads > 1 and info["supportsMultiThread"] and self.admit_file is None and (
+                self.work_budget is None or self.work_budget - self.used >= 2 * info["sizeBytes"]):
             try:
                 result = self._parallel(url, identity, headers, info, media, threads, max_retries)
             except RangeIgnored:
@@ -393,6 +444,7 @@ class Downloader:
                                     block = res.read(min(BLOCK, end - start - count))
                                     if not block:
                                         raise MediaError("NETWORK")
+                                    self._space(len(block))
                                     dst.write(block)
                                     count += len(block)
                                     update(i, count)
@@ -424,6 +476,7 @@ class Downloader:
                 with path.open("rb") as src:
                     while block := src.read(BLOCK):
                         self.control.check()
+                        self._space(len(block))
                         dst.write(block)
                         joined.update(block)
             dst.flush()
@@ -448,6 +501,7 @@ class Downloader:
                 with Path(item["path"]).open("rb") as src:
                     while block := src.read(BLOCK):
                         self.control.check()
+                        self._space(len(block))
                         dst.write(block)
         with output.open("rb") as src:
             check_mp4(src)
@@ -526,6 +580,8 @@ class Downloader:
 
     def extractor_fragment(self, url, identity, headers):
         """Use only yt-dlp's HTTP downloader, never its external downloader dispatch."""
+        if self.work_budget is not None:
+            return self._single(url, identity, headers, media=True)
         from .extract import youtube_dl
         from yt_dlp.downloader.http import HttpFD
         statepath = self.root/(key(identity)+".json")

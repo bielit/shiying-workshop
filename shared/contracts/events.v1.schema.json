@@ -162,6 +162,17 @@
                 "type": "string"
               }
             },
+            "allowFakeIp": {"type": "boolean"},
+            "automationLimits": {
+              "type": "object",
+              "properties": {
+                "targetBytes": {"type": "integer", "minimum": 10000000, "maximum": 500000000},
+                "maxDurationMs": {"type": "integer", "minimum": 1000, "maximum": 7200000},
+                "workBudgetBytes": {"type": "integer", "minimum": 1, "maximum": 51200000000}
+              },
+              "required": ["targetBytes", "maxDurationMs", "workBudgetBytes"],
+              "additionalProperties": false
+            },
             "remote": {
               "type": "boolean"
             },
@@ -744,7 +755,8 @@
             "items": {
               "type": "array",
               "items": {
-                "$ref": "job.v1.schema.json#/$defs/preview"
+                "$ref": "job.v1.schema.json#/$defs/preview",
+                "description": "Preview metadata may include sourceExt and optional container/codec fields on selected track candidates."
               }
             }
           },
@@ -933,7 +945,16 @@
                 "PAUSED",
                 "CANCELLED",
                 "HDR",
-                "CONTAINER"
+                "CONTAINER",
+                "DURATION_EXCEEDED",
+                "DURATION_UNKNOWN",
+                "SIZE_UNACHIEVABLE",
+                "FILE_TOO_LARGE",
+                "SELECTION_REQUIRED",
+                "TEMP_FULL",
+                "INTAKE_PAUSED",
+                "ASSET_EXPIRED",
+                "CREDENTIAL_CHANGED"
               ]
             },
             "number": {
