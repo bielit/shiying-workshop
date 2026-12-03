@@ -19,6 +19,7 @@ from desktop.app.lan.pairing import Pairing
 from desktop.app.lan.server import Network, make_app
 from desktop.app.platform_runtime import EngineLock, process_command
 from desktop.app.repository import Repository, uid, utc
+from shared.engine.runtime_paths import read_product_version
 
 OLD_LAN = "/api/v1"
 NEW_LAN = "/api/lan/v1"
@@ -204,7 +205,7 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(snapshot["jobs"][0]["label"], path.name)
         self.assertEqual(snapshot["jobs"][0]["details"]["localProbe"]["audio"]["codec"], "pcm_s16le")
         self.assertEqual(snapshot["home"]["previews"], [])
-        self.assertEqual(snapshot["product"], {"version": "0.2.0", "versionCode": 2})
+        self.assertEqual(snapshot["product"], read_product_version())
         self.assertNotIn("reference", snapshot["jobs"][0])
 
         pids = self.holding_worker()

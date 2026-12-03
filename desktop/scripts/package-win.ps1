@@ -20,6 +20,7 @@ $Local = Join-Path $Desktop '.local'
 $Venv = Join-Path $Local 'pack-venv'
 $Build = Join-Path $Local 'build-win'
 $Dist = Join-Path $Local 'dist'
+$RuntimeBin = Join-Path $Desktop 'runtime\bin'
 $SourcePython = Join-Path $Desktop 'runtime\.venv\Scripts\python.exe'
 $Python = Join-Path $Venv 'Scripts\python.exe'
 $Name = '拾影工坊'
@@ -34,6 +35,18 @@ $ZipTemp = Join-Path $Dist (".$ArchiveName." + [guid]::NewGuid().ToString('N') +
 function Invoke-Python([string]$Executable, [string[]]$Arguments) {
     & $Executable @Arguments
     if ($LASTEXITCODE -ne 0) { throw "Python 命令执行失败，退出码 $LASTEXITCODE。" }
+}
+
+function Assert-EssentialsFfmpeg([string]$Bin) {
+    foreach ($tool in @('ffmpeg.exe', 'ffprobe.exe')) {
+        $exe = Join-Path $Bin $tool
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "缺少转码工具：$exe。请先执行 desktop\scripts\bootstrap.ps1。"
+        }
+        $versionInfo = @(& $exe -version)
+        if ($LASTEXITCODE -ne 0) { throw "$tool 无法正常运行。" }
+        Write-Host $versionInfo[0]
+    }
 }
 
 function Assert-Package([string]$Folder) {
@@ -80,12 +93,6 @@ function Remove-ExtraQtFiles([string]$Qt) {
     }
 }
 
-foreach ($tool in @('ffmpeg.exe', 'ffprobe.exe')) {
-    if (-not (Test-Path -LiteralPath (Join-Path $Desktop "runtime\bin\$tool") -PathType Leaf)) {
-        throw "缺少 desktop/runtime/bin/$tool，请先准备源码运行所需的媒体工具。"
-    }
-}
-
 [IO.Directory]::CreateDirectory($Stage) | Out-Null
 [IO.Directory]::CreateDirectory($Dist) | Out-Null
 $OldConfig = $env:PYINSTALLER_CONFIG_DIR
@@ -107,11 +114,12 @@ try {
         Invoke-Python $base @('-I', '-B', '-m', 'venv', $Venv)
     }
     Invoke-Python $Python @('-I', '-B', '-c', 'import sys, struct; sys.exit(not (sys.version_info[:2] == (3, 12) and struct.calcsize(chr(80)) == 8))')
+    Assert-EssentialsFfmpeg $RuntimeBin
 
     $pip = @('-I', '-B', '-m', 'pip', '--disable-pip-version-check', 'install', '--no-input',
         '--retries', '2', '--timeout', '30', '--only-binary=:all:', '--cache-dir',
         (Join-Path $Build 'pip-cache'), '-r', (Join-Path $Desktop 'deps\requirements-win64.txt'),
-        'pyinstaller>=6.14,<7', 'socksio>=1,<2', 'Pillow>=11,<14', 'tzdata')
+        'pyinstaller>=6.14,<7', 'socksio>=1,<2', 'tzdata')
     Invoke-Python $Python $pip
     Invoke-Python $Python @('-I', '-B', '-m', 'pip', 'check')
 
@@ -123,8 +131,6 @@ try {
         '--add-data', "$(Join-Path $Desktop 'app\ui\theme.qss');desktop/app/ui",
         '--add-data', "$(Join-Path $Desktop 'app\ui\theme_dark.qss');desktop/app/ui",
         '--add-data', "$icon;desktop/app/ui",
-        '--add-data', "$(Join-Path $Desktop 'runtime\bin\ffmpeg.exe');bin",
-        '--add-data', "$(Join-Path $Desktop 'runtime\bin\ffprobe.exe');bin",
         '--collect-data', 'certifi', '--collect-data', 'tzdata')
     foreach ($asset in @('index.html', 'admin.css', 'admin.js')) {
         $buildArgs += @('--add-data', "$(Join-Path $Desktop "app\web_admin\$asset");desktop/app/web_admin")
@@ -137,7 +143,7 @@ try {
             'desktop.app.lan', 'desktop.app.platform_win')) {
         $buildArgs += @('--collect-submodules', $package)
     }
-    foreach ($module in @('anyio._backends._asyncio', 'httpx', 'socksio', 'PIL.Image', 'qrcode.image.pil',
+    foreach ($module in @('anyio._backends._asyncio', 'httpx', 'socksio',
             'fastapi', 'starlette', 'pydantic', 'uvicorn.logging', 'uvicorn.loops.auto',
             'uvicorn.protocols.http.auto', 'uvicorn.lifespan.on', 'desktop.app.service', 'desktop.app.daemon',
             'desktop.app.engine_client', 'desktop.app.platform_runtime', 'PySide6.QtSvg')) {
@@ -154,7 +160,11 @@ try {
         'QtTextToSpeech', 'QtRemoteObjects', 'QtNfc', 'QtSpatialAudio', 'QtWebSockets')) {
         $buildArgs += @('--exclude-module', "PySide6.$module")
     }
-    $buildArgs += @('--exclude-module', 'tkinter', '--exclude-module', 'unittest', (Join-Path $Desktop 'app\main.py'))
+    # FastAPI imports the OpenTelemetry API at startup.
+    foreach ($module in @('tkinter', 'unittest', 'PIL', 'Pillow', 'setuptools', 'pkg_resources')) {
+        $buildArgs += @('--exclude-module', $module)
+    }
+    $buildArgs += (Join-Path $Desktop 'app\main.py')
     Invoke-Python $Python $buildArgs
 
     # PyInstaller's automatic Qt hook imports QtCore before main.py. Configure Qt in the GUI path only.
@@ -169,6 +179,9 @@ try {
     Invoke-Python $Python @('-I', '-B', '-m', 'PyInstaller', '--distpath', $Stage,
         '--workpath', (Join-Path $Stage 'work'), $spec)
 
+    $BinOut = Join-Path $Internal 'bin'
+    [IO.Directory]::CreateDirectory($BinOut) | Out-Null
+    Copy-Item -LiteralPath @((Join-Path $RuntimeBin 'ffmpeg.exe'), (Join-Path $RuntimeBin 'ffprobe.exe')) -Destination $BinOut
     $Qt = Join-Path $Internal 'PySide6'
     Remove-ExtraQtFiles $Qt
     foreach ($asset in @('QtSvg.pyd', 'Qt6Svg.dll')) {
@@ -180,17 +193,20 @@ try {
         (Join-Path $Project 'LICENSE')) -Destination $Output
     Assert-Package $Output
 
-    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-    $zip = [IO.Compression.ZipFile]::Open($ZipTemp, [IO.Compression.ZipArchiveMode]::Create)
-    try {
-        $root = "$Name-v$Version/"
-        $zip.CreateEntry($root) | Out-Null
-        foreach ($file in (Get-ChildItem -LiteralPath $Output -File -Recurse -Force)) {
-            $entry = $root + $file.FullName.Substring($Output.Length + 1).Replace('\', '/')
-            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file.FullName, $entry,
-                [IO.Compression.CompressionLevel]::Optimal) | Out-Null
-        }
-    } finally { $zip.Dispose() }
+    $compress = @'
+from pathlib import Path
+import sys
+from zipfile import ZIP_DEFLATED, ZipFile
+
+folder, archive = map(Path, sys.argv[1:3])
+root = sys.argv[3]
+with ZipFile(archive, 'w', compression=ZIP_DEFLATED, compresslevel=9) as target:
+    target.writestr(root + '/', b'')
+    for file in sorted(folder.rglob('*')):
+        if file.is_file():
+            target.write(file, root + '/' + file.relative_to(folder).as_posix())
+'@
+    Invoke-Python $Python @('-I', '-B', '-c', $compress, $Output, $ZipTemp, "$Name-v$Version")
     if ([IO.File]::Exists($Archive)) {
         [IO.File]::Replace($ZipTemp, $Archive, [NullString]::Value)
     } else {

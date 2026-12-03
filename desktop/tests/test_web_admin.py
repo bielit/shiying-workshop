@@ -12,7 +12,7 @@ from desktop.app.automation.api import AUTO, make_app
 from desktop.app.automation.auth import AutoAuth
 from desktop.app.repository import uid
 from desktop.tests.test_auto_api import ApiFixture, BASE, PASSWORD, URL, authorization, source
-from shared.engine.runtime_paths import bundled
+from shared.engine.runtime_paths import bundled, read_product_version
 
 
 class Markup(HTMLParser):
@@ -191,7 +191,7 @@ class WebAdminTests(ApiFixture, unittest.TestCase):
     def test_overview_intake_trial_queue_and_redacted_diagnostic(self):
         admin, write = self.logged_in()
         bot = authorization(self.engine.auto_auth.issue("试跑对照")["token"])
-        self.assertEqual(admin.get(ADMIN + "/overview").json()["version"], "0.2.0")
+        self.assertEqual(admin.get(ADMIN + "/overview").json()["version"], read_product_version()["version"])
         self.assertFalse(admin.patch(ADMIN + "/intake", json={"accepting": False}, headers=write).json()["accepting"])
         self.assertEqual(admin.post(AUTO + "/inspect", json=source(), headers=bot).status_code, 503)
         self.assertTrue(admin.patch(ADMIN + "/intake", json={"accepting": True}, headers=write).json()["accepting"])

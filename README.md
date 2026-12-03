@@ -5,11 +5,11 @@
 **完全本地运行的 Windows & Android 双端网页视频抓取、格式转换、多线程直链下载与开源自动化引擎**
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20Android%2010%2B%20arm64-2563eb?style=flat-square)](#-双端与多形态一览)
-[![Release](https://img.shields.io/badge/Version-v0.2.0-4f8cff?style=flat-square)](../../releases)
+[![Release](https://img.shields.io/badge/Version-v0.2.1-4f8cff?style=flat-square)](../../releases)
 [![Local First](https://img.shields.io/badge/Privacy-100%25%20本地运行-1a7f37?style=flat-square)](#-隐私承诺与合规说明)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-[核心功能](#-核心功能亮点) · [双端与多形态一览](#-双端与多形态一览) · [快速上手](#-快速上手) · [机器人与智能体生态](#-机器人与智能体轻生态) · [项目结构](#-项目结构) · [隐私与合规](#-隐私承诺与合规说明)
+[核心功能](#-核心功能亮点) · [双端与多形态一览](#-双端与多形态一览) · [快速上手](#-快速上手) · [机器人与智能体生态](#-机器人与智能体轻生态) · [更新日志](CHANGELOG.md) · [隐私与合规](#-隐私承诺与合规说明)
 
 </div>
 
@@ -79,7 +79,7 @@
 
 ### 方式一：Windows 电脑直接运行（绿色免安装，推荐）
 
-1. 前往 **[Releases（版本发布页）](../../releases)** 下载 **`拾影工坊-v0.2.0.zip`**（约 124.5 MB）。
+1. 前往 **[Releases（版本发布页）](../../releases)** 下载 **`拾影工坊-v0.2.1.zip`**（约 115.8 MB）。
 2. 将压缩包解压到任意文件夹：
    - 日常手动使用：直接双击 **`拾影工坊.exe`** 即可打开，关闭窗口时可自由选择连后台一起退出，或缩进托盘继续在后台服务；
    - 纯后台给机器人/智能体供能：双击同目录的 **`启动无界面引擎.cmd`**，按需在设置中开启 Web 调试台（默认地址 `http://127.0.0.1:8766/admin`）。
@@ -87,10 +87,10 @@
 
 ### 方式二：Android 手机直接安装（独立运行，推荐）
 
-1. 前往 **[Releases（版本发布页）](../../releases)** 下载 **`拾影工坊-v0.2.0.apk`**（约 78.0 MB，**适用 Android 10 及以上、现代 64 位安卓手机**）。
-2. 传到手机直接安装即可脱离电脑独立使用；已装旧版 `v0.1.0` 的设备可直接覆盖升级，保留全部设置与本地登录凭证。
+1. 前往 **[Releases（版本发布页）](../../releases)** 下载 **`拾影工坊-v0.2.1.apk`**（约 58.6 MB，**适用 Android 10 及以上、现代 64 位安卓手机**）。
+2. 传到手机直接安装即可脱离电脑独立使用；已装旧版 `v0.1.0` / `v0.2.0` 的设备可直接覆盖升级，保留全部设置与本地登录凭证。
 
-更多日常操作细节，请查看根目录（或电脑压缩包内）的 **[使用指南.txt](使用指南.txt)**。
+更多日常操作细节，请查看根目录（或电脑压缩包内）的 **[使用指南.txt](使用指南.txt)**；历次版本变动见 **[CHANGELOG.md](CHANGELOG.md)**。
 
 ---
 
@@ -165,6 +165,7 @@ shiying-workshop/
 │   └── scripts/           # 构建、验包与设备校验脚本
 ├── integrations/          # QQ 机器人与 AI 智能体轻量薄壳对接示范
 ├── docs/                  # 架构设计与版本升级蓝图
+├── CHANGELOG.md           # 历次公开版本更新日志
 ├── 使用指南.txt            # 面向日常用户的大白话全功能说明
 └── LICENSE                # GNU GPLv3 开源协议全文
 ```
