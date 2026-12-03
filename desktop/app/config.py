@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import RLock
 
 from shared.engine.download import FILE_GROUPS, file_extension
-from shared.engine.runtime_paths import APP_DIR, FROZEN, SOURCE_ROOT, bundled
+from shared.engine.runtime_paths import APP_DIR, BUNDLE_DIR, FROZEN, SOURCE_ROOT
 
 from .automation.rules import settings_values
 from .repository import Conflict
@@ -38,15 +38,43 @@ def data_dir(override=None):
 
 
 def media_tool(name):
-    if os.name == "nt":
-        return bundled(f"bin/{name}.exe" if FROZEN else f"desktop/runtime/bin/{name}.exe")
-    configured = os.environ.get("SHIYING_" + name.upper())
-    if configured:
-        binary = Path(configured)
-        if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
-            raise ValueError(f"{name} 需指向可执行文件的绝对路径")
-        return binary.resolve()
-    return Path(shutil.which(name) or name)
+    _, ffmpeg, ffprobe = find_media_tools(data_dir())
+    return {"ffmpeg": ffmpeg, "ffprobe": ffprobe}[name]
+
+
+def bundled_media_bin():
+    return BUNDLE_DIR / "bin" if FROZEN else DESKTOP / "runtime" / "bin"
+
+
+def tool_names():
+    return ("ffmpeg.exe", "ffprobe.exe") if os.name == "nt" else ("ffmpeg", "ffprobe")
+
+
+def find_media_tools(root):
+    from .platform_runtime import checked_media_path
+
+    def pair(paths):
+        return all(path and path.is_absolute() and path.is_file() and os.access(path, os.X_OK) for path in paths)
+
+    names = tool_names()
+    packaged = tuple(bundled_media_bin() / name for name in names)
+    if pair(packaged):
+        return ("bundled", *packaged)
+    extension = []
+    try:
+        for name in names:
+            extension.append(checked_media_path(root, "extensions", "ffmpeg", "bin", name, file=True))
+        if pair(extension):
+            return ("extension", *extension)
+    except OSError:
+        pass
+    system = tuple(Path(value).resolve() if value else None
+                   for name in ("ffmpeg", "ffprobe")
+                   for value in (shutil.which(name) if os.name == "nt" else
+                                 os.environ.get("SHIYING_" + name.upper()) or shutil.which(name),))
+    if pair(system):
+        return ("system", *system)
+    return ("missing", None, None)
 
 
 def __getattr__(name):

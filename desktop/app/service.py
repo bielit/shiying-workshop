@@ -14,16 +14,18 @@ from shared.engine.contracts import ERRORS
 from shared.engine.errors import MediaError, redact_diagnostic
 from shared.engine.ipc import RULES, validate
 from shared.engine.policy import X_HOSTS, links, parse_cookies, parts
+from shared.engine.presets import source_copy_needs_tools
 from shared.engine.runtime_paths import read_product_version
 from shared.engine.transport import Transport, proxy_url
 
-from .config import CLOSE_MODES, DEFAULTS, OPEN_MODES, THEME_MODES, Settings, data_dir, media_tool
+from .config import CLOSE_MODES, DEFAULTS, OPEN_MODES, THEME_MODES, Settings, data_dir
 from .automation.auth import AutoAuth
 from .automation.jobs import AutoJobs, JOB_TERMINAL
 from .automation.rules import CONSOLE, MB
 from .automation.store import instant
 from .lan.pairing import Pairing
 from .lan.server import LanServer, Network, private_networks
+from .media_tools import MediaTools
 from .platform_runtime import secret_store
 from .repository import ACTIVE, READY, Conflict, Repository
 from .scheduler import Scheduler
@@ -62,7 +64,6 @@ class EngineService:
         self.clock = clock
         self.auto_http = None
         self.allow_fake_ip = allow_fake_ip
-        self.ffmpeg, self.ffprobe = media_tool("ffmpeg"), media_tool("ffprobe")
         self.product = read_product_version()
         self.instance_id = str(uuid4())
         self.revision = 0
@@ -71,6 +72,7 @@ class EngineService:
         self.last_snapshot = None
         self.settings = settings if settings is not None else Settings(self.root / "settings.json")
         self.secrets, transform = secrets if secrets is not None else secret_store(self.root / "secrets")
+        self.media = MediaTools(self.root, self.proxy)
         self.repo = repo if repo is not None else Repository(
             self.root / "queue.sqlite3", lambda value: transform(value.encode("utf-8")),
             lambda value: transform(value, decrypt=True).decode("utf-8"))
@@ -85,12 +87,39 @@ class EngineService:
             self.pairing = Pairing(self.repo, transform, lambda value: transform(value, decrypt=True))
             self.lan = LanServer(self.repo, self.pairing, lambda: self.settings.get("destination"))
             self.scheduler = Scheduler(self.repo, self.payload, self.notify, host=host, data=self.root,
-                                       ffprobe=self.ffprobe, auto=self.automation, autostart=autostart)
+                                       auto=self.automation, autostart=autostart)
         except BaseException:
             if repo is None:
                 self.repo.close()
             raise
         self.owns_repo = repo is None
+
+    def proxy(self):
+        with self.settings.lock:
+            mode = self.settings.get("proxyMode")
+            proxy = {"mode": mode}
+            if mode == "manual":
+                proxy["url"] = self.secrets.read("proxy.dpapi") or self.settings.get("proxyAddress")
+            return proxy
+
+    def media_busy(self, rows=None):
+        if rows is None:
+            rows = self.repo.snapshot()
+        return any(row["state"] in ACTIVE and (
+            row["operation"] in ("probe_local", "convert_local", "download_and_convert")
+            or row["origin"] == "automation" and row["operation"] in ("probe_url", "probe_file"))
+                   for row in rows)
+
+    def media_status(self, rows=None):
+        return self.media.status(busy=self.media_busy(rows))
+
+    def require_media(self):
+        if not self.media.status()["ready"]:
+            raise MediaError("MEDIA_TOOLS_MISSING")
+
+    def uninstall_media(self):
+        with self.scheduler.lock, self.repo.lock:
+            self.media.uninstall(busy=self.media_busy())
 
     def notify(self, kind, value):
         if kind == "changed":
@@ -134,13 +163,14 @@ class EngineService:
             settings = {key: self.settings.get(key) for key in (*DEFAULTS, "destination")}
         with self.repo.lock, self.state_lock:
             rows = self.repo.snapshot()
+            media = self.media_status(rows)
             history = self.repo.recent_parses()
             view = {"instanceId": self.instance_id, "jobs": [self.job_view(row) for row in rows
                                                             if row["origin"] != "automation"],
                     "assets": {key: self.repo.assets(key) for key in ("media", "file")},
                     "history": history, "settings": settings, "lan": lan, "product": self.product,
                     "home": self.home_view(history, [row for row in rows if row["origin"] == "desktop"]),
-                    "toolsReady": all(path.is_file() for path in (self.ffmpeg, self.ffprobe))}
+                    "toolsReady": media["ready"], "mediaTools": media}
             changed = view != self.last_snapshot
             if changed:
                 self.last_snapshot = view
@@ -163,6 +193,8 @@ class EngineService:
             "test_connection": self.test_connection, "set_proxy": self.set_proxy,
             "settings_update": self.update_settings, "import_cookies": self.import_cookies,
             "cookies": self.cookies, "export_cookies": self.export_cookies, "clear_cookies": self.clear_cookies,
+            "media_tools_status": self.media_status, "media_tools_install": self.media.start,
+            "media_tools_cancel": self.media.cancel, "media_tools_uninstall": self.uninstall_media,
             "lan_networks": self.networks, "lan_page": self.lan_page,
             "lan_start": self.lan_start, "lan_stop": self.lan.stop,
             "pair_issue": self.pair_issue, "pair_reset": self.pairing.reset, "pair_revoke": self.pairing.revoke,
@@ -241,6 +273,7 @@ class EngineService:
 
     def close(self):
         self.begin_stop()
+        self.media.close()
         if self.auto_http:
             self.auto_http.close()
         self.lan.close()
@@ -251,19 +284,18 @@ class EngineService:
     def payload(self, row):
         operation = row["operation"]
         opts = row["options"]
-        binary = {"ffmpeg": str(self.ffmpeg), "ffprobe": str(self.ffprobe), "workDir": str(self.root / "work")}
+        media = self.media.status()
+        binary = {"ffmpeg": media["ffmpeg"], "ffprobe": media["ffprobe"], "workDir": str(self.root / "work")}
         payload = {"operation": operation, **binary}
+        if operation in ("probe_local", "convert_local") and not media["ready"]:
+            raise MediaError("MEDIA_TOOLS_MISSING")
         if operation == "probe_local":
             return payload | {"input": self.repo.reference(row)}
         if operation == "convert_local":
             payload["input"] = self.repo.reference(row)
             return payload | output_options(operation, opts)
-        mode = self.settings.get("proxyMode")
-        proxy = {"mode": mode}
-        if mode == "manual":
-            proxy["url"] = self.secrets.read("proxy.dpapi") or self.settings.get("proxyAddress")
         origin = row["origin"]
-        payload.update(url=self.repo.reference(row), proxy=proxy, remote=origin != "desktop")
+        payload.update(url=self.repo.reference(row), proxy=self.proxy(), remote=origin != "desktop")
         if origin == "automation":
             payload.update(self.automation.payload(row))
         if origin != "desktop":
@@ -308,6 +340,7 @@ class EngineService:
         self.submit(inputs)
 
     def local(self, paths):
+        self.require_media()
         unique = {}
         for path in paths:
             absolute = os.path.abspath(path)
@@ -325,6 +358,7 @@ class EngineService:
         return sources
 
     def convert_local(self, selections, destination=None):
+        self.require_media()
         if destination is None:
             destination = self.settings.get("destination")
         if not Path(destination).is_absolute():
@@ -358,6 +392,9 @@ class EngineService:
         rule = RULES["start"]["properties"]["payload"]
         jobs = []
         for source, kind, item, video, audio, cover in selections:
+            if kind == "local" or source_copy_needs_tools(
+                    preset, advanced, video, audio, (*item.get("qualities", ()), *item.get("audioTracks", ()))):
+                self.require_media()
             opts = {"title": item["title"], "destination": self.settings.get("destination"),
                     "presetId": preset, "advanced": advanced, "cover": "save" if cover else "preview",
                     "coverPath": item.get("localCover")}
@@ -494,7 +531,8 @@ class EngineService:
     def _submit_auto(self, action, body, key_id, idempotency_key):
         if self.scheduler.stop_dispatch.is_set():
             raise MediaError("INTAKE_PAUSED")
-        order, wait = self.automation.submit(action, body, key_id, idempotency_key)
+        order, wait = self.automation.submit(action, body, key_id, idempotency_key,
+                                             require_media=self.require_media)
         self.scheduler.wake.set()
         return self.automation.get(order, key_id, wait)
 
@@ -582,6 +620,7 @@ class EngineService:
             metrics = {row["metric"]: row["count"] for row in self.repo.rows(
                 "SELECT metric,count FROM auto_counts WHERE local_day=?", (today,))}
             return {"appVersion": self.product["version"], "version": self.product["version"],
+                    "mediaTools": self.media_status(),
                     "running": not self.scheduler.stop_dispatch.is_set(),
                     "accepting": guard["accepting"], "settingsRevision": guard["settingsRevision"],
                     "queued": runs.get("queued", 0) + runs.get("recovering", 0),

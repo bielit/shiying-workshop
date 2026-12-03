@@ -13,6 +13,7 @@ from shared.engine.presets import source_copy_format
 from .common import ComboBox, EmptyState, badge, button, card, duration, install_wheel_guard, label, message, page, show_diagnostic, size
 from .format_options import FIELDS, advanced_values, codec_name
 from .icons import bind
+from .media_tools import guide_media
 
 FORMATS = {
     "mp4_hd": ("通用高清", "画面和声音符合要求时直接保存，更省时间"),
@@ -569,19 +570,36 @@ class Preview(QWidget):
 
     def submit(self):
         selected = [row for row in self.rows if row[3] and row[3].isChecked()]
+        if not selected:
+            return
         preset = "source_copy" if self.keep_original.isChecked() else self.preset
         try:
-            self.ctrl.add_outputs([(s, k, i, v.currentData(), selected_tracks(i, v, a)[2], c.isChecked())
-                                   for s, k, i, _, v, a, c, _ in selected],
-                                  preset, advanced_values(self.fields, preset))
+            tasks = [(s, k, i, v.currentData(), selected_tracks(i, v, a)[2], c.isChecked())
+                     for s, k, i, _, v, a, c, _ in selected]
+            advanced = advanced_values(self.fields, preset)
         except (ValueError, MediaError):
+            message(self, "请检查高级参数", "请输入有效的整数，结束时间须晚于开始时间。")
+            return
+        self.save_outputs(selected, tasks, preset, advanced)
+
+    def save_outputs(self, selected, tasks, preset, advanced):
+        try:
+            self.ctrl.add_outputs(tasks, preset, advanced)
+        except MediaError as exc:
+            if exc.code == "MEDIA_TOOLS_MISSING":
+                guide_media(self, self.ctrl, lambda: self.save_outputs(selected, tasks, preset, advanced))
+            else:
+                message(self, "无法加入队列", str(exc))
+            return
+        except ValueError:
             message(self, "请检查高级参数", "请输入有效的整数，结束时间须晚于开始时间。")
             return
         except Exception:
             message(self, "无法加入队列", "请检查本机磁盘空间后再试。")
             return
         for row in selected:
-            self.rows.remove(row)
-            row[-1].deleteLater()
+            if row in self.rows:
+                self.rows.remove(row)
+                row[-1].deleteLater()
         self.show_preview_error(f"已加入 {len(selected)} 项，可在任务队列查看进展。", None)
         self.update_selection()

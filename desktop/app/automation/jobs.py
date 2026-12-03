@@ -122,7 +122,7 @@ class AutoJobs:
             return run
         return None
 
-    def submit(self, action, body, key, idem):
+    def submit(self, action, body, key, idem, *, require_media=None):
         url, spec, caller, idem, wait = rules.request(action, body, idem)
         caller = self._hash("caller", key, caller)
         body_hash = self._hash("order", url, spec, caller)
@@ -137,6 +137,8 @@ class AutoJobs:
                     if old["body_hash"] != body_hash:
                         raise Conflict("幂等键对应的请求参数已变化")
                     return old["id"], wait
+            if require_media and action == "deliver" and spec["sourceType"] == "media":
+                require_media()
             guard = self.settings.automation()
             if not guard["accepting"]:
                 raise MediaError("INTAKE_PAUSED")

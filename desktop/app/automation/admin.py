@@ -188,7 +188,8 @@ def mount_admin(app, engine, base, mode, active):
         if "@" in proxy["address"]:
             proxy["address"] = ""
         return {"guardrails": guard, "listener": engine.auto_http_status(),
-                "credentials": auth.credentials(), "proxy": proxy}
+                "credentials": auth.credentials(), "proxy": proxy,
+                "version": engine.product["version"], "mediaTools": engine.media_status()}
 
     @app.get(ADMIN + "/settings")
     def settings(request: Request):

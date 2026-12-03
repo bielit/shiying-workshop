@@ -11,6 +11,7 @@ from shared.engine.presets import original_extension, source_copy_format
 from .common import ComboBox, badge, button, card, duration, files, install_wheel_guard, label, page, size, style_property
 from .format_options import FIELDS, advanced_values, codec_name
 from .icons import IconLabel
+from .media_tools import guide_media, media_state
 
 
 FORMATS = {
@@ -168,6 +169,13 @@ class ConvertView(QWidget):
         pane, layout = page("格式转换", "添加本地文件，检查原格式并选择要保存的格式。")
         outer.addWidget(pane, 1)
 
+        self.media_hint, hint = card()
+        notice = QHBoxLayout()
+        notice.addWidget(label("安装音视频扩展包后即可检查和转换本地文件。", "muted", True), 1)
+        notice.addWidget(button("一键安装音视频扩展包", lambda: guide_media(self, self.ctrl), "soft"))
+        hint.addLayout(notice)
+        layout.addWidget(self.media_hint)
+
         self.drop_area = DropArea(self.add_paths, self.browse)
         layout.addWidget(self.drop_area)
         tools = QHBoxLayout()
@@ -249,12 +257,21 @@ class ConvertView(QWidget):
                 additions.setdefault(key, absolute)
         if not additions:
             return
+        if not media_state(self.ctrl)["ready"]:
+            guide_media(self, self.ctrl, lambda: self.add_paths(list(additions.values())))
+            return
         self.adding = True
         try:
             sources = self.ctrl.local(list(additions.values()))
             if sources is None:
                 self.show_feedback("后台引擎仍是旧版本，请退出并停止后台引擎，再重新打开拾影工坊。")
                 return
+        except MediaError as exc:
+            if exc.code == "MEDIA_TOOLS_MISSING":
+                guide_media(self, self.ctrl, lambda: self.add_paths(list(additions.values())))
+            else:
+                self.show_feedback(str(exc))
+            return
         except (OSError, ValueError):
             self.show_feedback("文件未加入探测队列，请检查后台引擎。")
             return
@@ -267,6 +284,7 @@ class ConvertView(QWidget):
         self.refresh()
 
     def refresh(self):
+        self.media_hint.setVisible(not media_state(self.ctrl)["ready"])
         probes = {job["source"]: job for job in self.ctrl.jobs() if job["operation"] == "probe_local"}
         for row in self.rows.values():
             job = probes.get(row.source)
@@ -351,7 +369,12 @@ class ConvertView(QWidget):
             tasks = [(row.source, preset, advanced_values(self.fields, preset)) for row in selected
                      if (preset := row.target.currentData())]
             self.ctrl.convert_local(tasks, self.destination_override)
-        except (ValueError, MediaError):
+        except MediaError as exc:
+            if exc.code == "MEDIA_TOOLS_MISSING":
+                guide_media(self, self.ctrl, self.submit)
+            else:
+                self.show_feedback(str(exc))
+        except ValueError:
             self.show_feedback("转换任务未加入队列，请检查高级参数或输出文件夹。")
         except OSError:
             self.show_feedback("转换任务未加入队列，请检查后台引擎和输出文件夹。")

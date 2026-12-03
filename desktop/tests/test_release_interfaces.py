@@ -9,12 +9,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import ModuleType
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import httpx
 
@@ -95,6 +96,36 @@ foreach ($entry in @((Join-Path $root 'unexpected.txt'), (Join-Path $inner 'data
                 result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
                                         env=env, capture_output=True, timeout=25)
                 self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+
+    def test_dual_windows_flavors(self):
+        script = SOURCE_ROOT / "desktop/scripts/package-win.ps1"
+        self.assertTrue(script.read_bytes().startswith(b"\xef\xbb\xbf"))
+        content = script.read_text(encoding="utf-8-sig")
+        self.assertIn("[ValidateSet('both', 'lite', 'full')] [string]$Flavor = 'both'", content)
+        self.assertIn("ShiyingWorkshop-v$Version-$edition.zip", content)
+        self.assertIn("compresslevel=9", content)
+        self.assertEqual(content.count("'-m', 'PyInstaller', '--distpath'"), 1)
+        for module in ("PIL", "Pillow", "setuptools", "pkg_resources"):
+            self.assertIn(f"'{module}'", content)
+        product = read_product_version()
+        version = product["version"]
+        top = f"拾影工坊-v{version}"
+        tools = {"ffmpeg.exe", "ffprobe.exe"}
+        common = {"拾影工坊.exe", "_internal", "启动无界面引擎.cmd", "使用指南.txt", "LICENSE"}
+        archives = SOURCE_ROOT / "desktop/.local/dist"
+        for flavor in ("lite", "full"):
+            archive = archives / f"ShiyingWorkshop-v{version}-{flavor}.zip"
+            if not archive.is_file():
+                continue  # The source suite also runs before packaging.
+            with self.subTest(flavor=flavor), ZipFile(archive) as zipped:
+                paths = {PurePosixPath(name) for name in zipped.namelist()}
+                self.assertEqual({path.parts[0] for path in paths}, {top})
+                self.assertEqual({path.parts[1] for path in paths if len(path.parts) > 1}, common)
+                found = {path for path in paths if path.name in tools}
+                self.assertEqual(found, {PurePosixPath(top, "_internal", "bin", name)
+                                         for name in tools} if flavor == "full" else set())
+                self.assertEqual(json.loads(zipped.read(f"{top}/_internal/version.json")), product)
+                self.assertEqual(zipped.getinfo(f"{top}/拾影工坊.exe").compress_type, ZIP_DEFLATED)
 
     def test_web_admin_bundle_size(self):
         folder = SOURCE_ROOT / "desktop/app/web_admin"

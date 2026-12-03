@@ -60,6 +60,49 @@ SOURCE_CONTAINERS = {
 }
 
 
+def source_copy_needs_tools(preset, advanced, video, audio, tracks):
+    ids = {video, audio} - {None}
+    return (preset != "source_copy" or bool(advanced) or len(ids) != 1
+            or any(track.get("directFile") is False or track["id"] == "hls"
+                   for track in tracks if track["id"] in ids))
+
+
+def native_media_extension(path, fmt):
+    """Check container signatures before publishing the verified download verbatim."""
+    with Path(path).open("rb") as source:
+        head = source.read(4096)
+    suffix = (fmt.get("ext") or "").lower()
+    mime = fmt.get("mime") or ""
+    if head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free"):
+        return suffix if suffix in ("mp4", "m4v", "mov", "m4a", "3gp", "3g2") else (
+            "m4a" if mime == "audio/mp4" or fmt.get("vcodec") == "none" else
+            "mov" if mime == "video/quicktime" else "mp4")
+    if head.startswith(b"\x1aE\xdf\xa3"):
+        return suffix if suffix in ("webm", "mkv", "mka") else (
+            "webm" if b"webm" in head[:256] or mime.endswith("/webm") else
+            "mka" if fmt.get("vcodec") == "none" else "mkv")
+    if head.startswith(b"OggS"):
+        return suffix if suffix in ("ogg", "ogv", "oga", "opus") else (
+            "ogv" if mime == "video/ogg" else "ogg")
+    if head.startswith(b"RIFF"):
+        if head[8:12] == b"WAVE":
+            return "wav"
+        if head[8:12] == b"AVI ":
+            return "avi"
+    if head.startswith(b"FORM") and head[8:12] in (b"AIFF", b"AIFC"):
+        return suffix if suffix in ("aif", "aiff") else "aiff"
+    if len(head) >= 377 and head[0] == head[188] == head[376] == 0x47:
+        return "ts"
+    for prefix, ext in ((b"GIF87a", "gif"), (b"GIF89a", "gif"), (b"fLaC", "flac"),
+                        (b"FLV\x01", "flv"), (b"ID3", "mp3"),
+                        (b"\0\0\1\xba", "mpeg"), (b"\0\0\1\xb3", "mpeg")):
+        if head.startswith(prefix):
+            return suffix if ext == "mpeg" and suffix in ("mpg", "mpeg") else ext
+    if len(head) >= 7 and head[0] == 0xff and head[1] & 0xe0 == 0xe0:
+        return "aac" if head[1] & 0xf6 == 0xf0 else "mp3"
+    raise MediaError("DAMAGED")
+
+
 def original_extension(container, suffix, *, video, audio_codec):
     demuxers = container.split(",")
     if suffix in SOURCE_CONTAINERS and SOURCE_CONTAINERS[suffix][0] in demuxers:

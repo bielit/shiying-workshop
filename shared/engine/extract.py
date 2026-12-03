@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlsplit
 from urllib.error import HTTPError
 
 from . import policy
+from .download import direct_track, file_metadata, media_file
 from .errors import MediaError, diagnostic_details, redact_diagnostic
 
 MAX_ITEMS = 100
@@ -178,11 +179,13 @@ def catalog(info, preselect=None, *, automation=False):
                       "selected":preselect is None or index==preselect,"label":"动图・无声" if silent_gif else "",
                       "qualities":[{"id":f["format_id"],"width":f.get("width") or 0,"height":f.get("height") or 0,
                                     "fps":f.get("fps") or 0,"hasAudio":f in audio,
+                                    "directFile":direct_track(f),
                                     "estimatedBytes":estimated_bytes(f, duration),
                                     **format_fields(f, "ext", "vcodec", "acodec")} for f in video],
                       "audioTracks":[{"id":f["format_id"],"language":f.get("language") or "未标注",
                                       "name":f.get("format_note") or "原始音轨","channels":f.get("audio_channels") or 0,
                                       "kbps":f.get("abr") or 0,"embedded":f in video,
+                                      "directFile":direct_track(f),
                                       **format_fields(f, "ext", "acodec")} for f in audio],
                       "covers":[{"id":str(c.get("id",i)),"url":c["url"],"width":c.get("width") or 0,
                                  "height":c.get("height") or 0} for i,c in enumerate(entry.get("thumbnails") or [])
@@ -201,8 +204,8 @@ def direct_info(url,net):
         head = response.read(65536)
         mime = response.headers.get_content_type()
         final = response.url
-    path = PurePosixPath(urlsplit(final).path)
-    ext = path.suffix.lstrip(".").lower()
+        metadata = file_metadata(response, False, None)
+    ext, name = metadata["extension"], metadata["filename"]
     fid = "direct"
     if head.lstrip(b"\xef\xbb\xbf").startswith(b"#EXTM3U"):
         raw, final = net.small(final)
@@ -210,15 +213,14 @@ def direct_info(url,net):
         policy.check_hls(playlist)
         formats = hls_formats(playlist, final)
         if formats:
-            return {"id":hashlib.sha256(url.encode()).hexdigest(),"title":path.name or "视频",
+            return {"id":hashlib.sha256(url.encode()).hexdigest(),"title":name,
                     "formats":formats}
         ext, fid = "mp4", "hls"
-    elif not (mime.startswith(("video/","audio/")) or head[4:8] == b"ftyp"
-              or head.startswith((b"\x1aE\xdf\xa3",b"RIFF",b"ID3","OggS".encode()))):
+    elif not media_file(metadata, head) and not (mime == "image/gif" and head.startswith(b"GIF8")):
         raise MediaError("NO_MEDIA")
     policy.check_mp4(head)
-    return {"id":hashlib.sha256(url.encode()).hexdigest(),"url":final,"title":path.name or "媒体",
-            "format_id":fid,"ext":ext,"vcodec":"none" if mime.startswith("audio/") else None,
+    return {"id":hashlib.sha256(url.encode()).hexdigest(),"url":final,"title":name,
+            "format_id":fid,"ext":ext,"mime":mime,"vcodec":"none" if mime.startswith("audio/") else None,
             "protocol":"m3u8_native" if fid=="hls" else urlsplit(final).scheme}
 
 

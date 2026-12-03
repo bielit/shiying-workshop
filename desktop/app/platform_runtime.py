@@ -15,6 +15,33 @@ from uuid import uuid4
 from shared.engine.runtime_paths import FROZEN, SOURCE_ROOT
 
 
+def checked_media_path(root, *names, file=False):
+    """Check each component without following symlinks or Windows reparse points."""
+    path = root
+    for index, name in enumerate((None, *names)):
+        if name is not None:
+            if Path(name).name != name or name in (".", ".."):
+                raise PermissionError("扩展包路径无效")
+            path /= name
+        info = path.lstat()
+        expected = stat.S_ISREG if file and index == len(names) else stat.S_ISDIR
+        if (not expected(info.st_mode) or getattr(info, "st_file_attributes", 0)
+                & stat.FILE_ATTRIBUTE_REPARSE_POINT or not path.resolve().is_relative_to(root)):
+            raise PermissionError("扩展包路径不安全")
+    return path
+
+
+def check_media_tree(root, *names):
+    path = checked_media_path(root, *names)
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                check_media_tree(root, *names, entry.name)
+            else:
+                checked_media_path(root, *names, entry.name, file=True)
+    return path
+
+
 def root_key(root):
     return hashlib.sha256(os.fsencode(os.path.normcase(str(root.resolve())))).hexdigest()
 

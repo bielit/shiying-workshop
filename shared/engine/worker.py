@@ -1,5 +1,6 @@
 """Run one job at a time; stdin remains responsive while tools or routes are pending."""
 import json
+import os
 import re
 import sys
 import threading
@@ -14,12 +15,12 @@ if __package__ in ("",None):
 
 from .contracts import VERSION
 from .covers import cache_cover
-from .download import CONTENT_RANGE, Control, Downloader, media_file, probe_file, request_headers, sample
+from .download import CONTENT_RANGE, Control, Downloader, direct_track, media_file, probe_file, request_headers, sample
 from .errors import MediaError, describe, diagnostic_host
 from .extract import duration_ms, extract
 from .ipc import Channel, RULES, validate
 from .policy import check_hls, check_mp4, parse_cookies
-from .presets import build, execute, execute_target
+from .presets import build, execute, execute_target, native_media_extension
 from .probe import probe
 from .runtime_paths import FROZEN, bundled
 from .transport import Transport
@@ -113,7 +114,7 @@ def bounded_duration(fmt, net, work, ffprobe, control):
         duration = mp4_duration(final, net, headers)
         if duration:
             return duration
-    if len(head) >= limit or not head:
+    if len(head) >= limit or not head or not ffprobe:
         return None
     # A short sample may be a whole small file. Confirm the representation's length.
     file = probe_file(url, net, headers)
@@ -170,10 +171,17 @@ def perform(p, job, attempt, chan, control):
         config = p.get("proxy",{"mode":"system"})
         jar = parse_cookies(p["cookieText"],p.get("cookieSites",[])) if p.get("cookieText") else None
         net = Transport(**config,jar=jar,remote=p.get("remote",False),
+                        allow_loopback=os.environ.get("SHIYING_ALLOW_LOOPBACK") == "1",
                         allow_fake_ip=p.get("allowFakeIp"),
                         resolver=lambda url:chan.resolve(job,attempt,url,control))
         ffprobe = p.get("ffprobe",FFPROBE)
+        ffmpeg = p.get("ffmpeg", FFMPEG)
+        tools_ready = bool(ffprobe and ffmpeg)
         limits = p.get("automationLimits")
+        preset = p.get("presetId", "mp4_hd")
+        if not tools_ready and (op == "convert_local" or op == "download_and_convert" and (
+                preset != "source_copy" or p.get("advanced") or limits)):
+            raise MediaError("MEDIA_TOOLS_MISSING")
         root = Path(p.get("workDir", ".")).resolve() / job
         backend_budget = {"work_budget": limits["workBudgetBytes"] - limits["targetBytes"] - 2 * 1024**2} if limits else {}
         if op=="test_connection":
@@ -256,17 +264,26 @@ def perform(p, job, attempt, chan, control):
                     ids = list(dict.fromkeys(i for i in (vid,aid) if i is not None))
                     if not ids or any(i not in tracks[mid] for i in ids):
                         raise MediaError("FORMAT_CHANGED")
+                    native = not tools_ready
+                    if native and (len(ids) != 1 or not direct_track(tracks[mid][ids[0]])):
+                        raise MediaError("MEDIA_TOOLS_MISSING")
                     stage = "download"
                     emit("progress", {"stage": stage})
                     try:
-                        files = [dl.track(tracks[mid][i], mid+"/"+i, p.get("threads", 8), p.get("retries", 5))["path"] for i in ids]
+                        files = [dl.track(tracks[mid][i], mid+"/"+i, p.get("threads", 8), p.get("retries", 5)) for i in ids]
                         break
                     except Exception as exc:
                         if refresh or describe(exc,stage)["code"]!="FORBIDDEN":
                             raise
-                source = files[0]
-                audio = files[1] if len(files)>1 else None
-                source_ext = tracks[mid][ids[0]].get("ext")
+                source = files[0]["path"]
+                track = tracks[mid][ids[0]]
+                if native:
+                    extension = native_media_extension(source, track)
+                    control.check()
+                    emit("done", {"state": "completed", "result": files[0] | {"originalExtension": extension}})
+                    return
+                audio = files[1]["path"] if len(files)>1 else None
+                source_ext = track.get("ext")
             else:
                 source,audio = p["input"],p.get("audioInput")
             control.check()
@@ -283,7 +300,7 @@ def perform(p, job, attempt, chan, control):
                     raise MediaError(reason)
             stage = "convert"
             args = {"audio_path":audio,"audio_info":audio_info,"audio_index":p.get("audioIndex"),
-                    "binary":p.get("ffmpeg",FFMPEG)}
+                    "binary":ffmpeg}
             if limits:
                 result = execute_target(p.get("presetId","mp4_chat"), source, info, root, limits,
                                         ffprobe, control, emit, **args)

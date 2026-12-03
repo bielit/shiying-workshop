@@ -177,10 +177,10 @@
               "type": "boolean"
             },
             "ffmpeg": {
-              "type": "string"
+              "anyOf": [{"type": "string"}, {"type": "null"}]
             },
             "ffprobe": {
-              "type": "string"
+              "anyOf": [{"type": "string"}, {"type": "null"}]
             }
           },
           "required": [
@@ -954,7 +954,8 @@
                 "TEMP_FULL",
                 "INTAKE_PAUSED",
                 "ASSET_EXPIRED",
-                "CREDENTIAL_CHANGED"
+                "CREDENTIAL_CHANGED",
+                "MEDIA_TOOLS_MISSING"
               ]
             },
             "number": {

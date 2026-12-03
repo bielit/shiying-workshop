@@ -136,11 +136,12 @@ async function poll() {
   const current = page;
   polling = true;
   try {
-    const data = await request("/" + (current === "settings" ? "session" : current));
+    const data = await request("/" + (current === "settings" ? "overview" : current));
     if (!csrf || current !== page) return;
     if (current === "overview") renderOverview(data);
     if (current === "queue") renderQueue(data.jobs);
     if (current === "temp") renderTemp(data);
+    if (current === "settings") renderMediaTools(data);
   } catch (error) {
     if (csrf && error.status) notice(error.message, true);
   } finally {
@@ -409,7 +410,15 @@ function renderX(status) {
   updateWrites();
 }
 
+function renderMediaTools(view) {
+  const state = view.mediaTools;
+  const detail = state.installing ? " · " + state.message
+    + (state.percent == null ? "" : " " + state.percent + "%") : "";
+  $("media-tools").textContent = "拾影工坊 v" + view.version + " · 音视频扩展包" + " · " + state.sourceLabel + detail;
+}
+
 function applySettings(view) {
+  renderMediaTools(view);
   const listener = view.listener;
   const access = {loopback: "本机", lan: "局域网", public: "公网"}[listener.mode];
   const bound = listener.running ? " · " + listener.address + ":" + listener.port

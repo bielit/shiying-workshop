@@ -5,7 +5,7 @@
 **完全本地运行的 Windows & Android 双端网页视频抓取、格式转换、多线程直链下载与开源自动化引擎**
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20Android%2010%2B%20arm64-2563eb?style=flat-square)](#-双端与多形态一览)
-[![Release](https://img.shields.io/badge/Version-v0.2.1-4f8cff?style=flat-square)](../../releases)
+[![Release](https://img.shields.io/badge/Version-v0.2.2-4f8cff?style=flat-square)](../../releases)
 [![Local First](https://img.shields.io/badge/Privacy-100%25%20本地运行-1a7f37?style=flat-square)](#-隐私承诺与合规说明)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
@@ -77,18 +77,25 @@
 
 普通用户无需安装任何开发环境，直接前往本仓库 **[Releases（版本发布页）](../../releases)** 下载成品即可开箱使用：
 
-### 方式一：Windows 电脑直接运行（绿色免安装，推荐）
+### 方式一：Windows 电脑直接运行（绿色免安装，按需二选一）
 
-1. 前往 **[Releases（版本发布页）](../../releases)** 下载 **`拾影工坊-v0.2.1.zip`**（约 115.8 MB）。
-2. 将压缩包解压到任意文件夹：
-   - 日常手动使用：直接双击 **`拾影工坊.exe`** 即可打开，关闭窗口时可自由选择连后台一起退出，或缩进托盘继续在后台服务；
-   - 纯后台给机器人/智能体供能：双击同目录的 **`启动无界面引擎.cmd`**，按需在设置中开启 Web 调试台（默认地址 `http://127.0.0.1:8766/admin`）。
-3. 所有设置、任务记录与默认下载目录均保存在软件同级的 `data` 文件夹内，不写系统垃圾；不需要时直接删除整个解压文件夹即可彻底清理。
+前往 **[Releases（版本发布页）](../../releases)**，按你的习惯挑一个下载即可：
+
+- **轻量按需版：`拾影工坊-v0.2.2-轻量版.zip`（约 39.0 MB，推荐大多数用户）**
+  - 秒速下载解压，直接双击 **`拾影工坊.exe`** 即可抓网页视频（单文件原样直存）、多线程高速下直链与开启 Web 管理台；
+  - 只有在用到「格式转换」、主动转码或合并音画分离高清视频时，软件才会提醒一键下载安装音视频扩展包（一次装好永久离线用；若电脑原本装过同类工具会自动免下载复用）。
+- **完整离线版：`拾影工坊-v0.2.2-完整离线版.zip`（约 115.8 MB）**
+  - 已内置全部音视频转码与合流引擎，适合离线电脑或希望一次下全的用户。
+
+两个版本均支持：
+1. 解压后双击 **`拾影工坊.exe`** 日常使用（关闭窗口可选退出或缩进托盘继续在后台服务）；
+2. 双击同目录 **`启动无界面引擎.cmd`** 纯后台给机器人/智能体供能，按需开启 Web 调试台（默认地址 `http://127.0.0.1:8766/admin`）；
+3. 全部设置、扩展包与默认下载目录均保存在软件同级 `data` 文件夹内，不写系统垃圾，删除整个解压文件夹即可彻底清理。
 
 ### 方式二：Android 手机直接安装（独立运行，推荐）
 
-1. 前往 **[Releases（版本发布页）](../../releases)** 下载 **`拾影工坊-v0.2.1.apk`**（约 58.6 MB，**适用 Android 10 及以上、现代 64 位安卓手机**）。
-2. 传到手机直接安装即可脱离电脑独立使用；已装旧版 `v0.1.0` / `v0.2.0` 的设备可直接覆盖升级，保留全部设置与本地登录凭证。
+1. 前往 **[Releases（版本发布页）](../../releases)** 下载 **`拾影工坊-v0.2.2.apk`**（约 58.6 MB，**适用 Android 10 及以上、现代 64 位安卓手机**）。
+2. 传到手机直接安装即可脱离电脑全功能离线独立使用；已装旧版 `v0.1.0` / `v0.2.0` / `v0.2.1` 的设备可直接覆盖升级，保留全部设置与本地登录凭证。
 
 更多日常操作细节，请查看根目录（或电脑压缩包内）的 **[使用指南.txt](使用指南.txt)**；历次版本变动见 **[CHANGELOG.md](CHANGELOG.md)**。
 
@@ -129,9 +136,10 @@ python3 -m desktop.app.main --init-admin --data-dir /path/to/data
 python3 -m desktop.app.main --headless --web-admin --data-dir /path/to/data
 ```
 
-### 3. 自行打包 Windows 绿色便携版 ZIP
+### 3. 自行打包 Windows 绿色便携版 ZIP（支持轻量版与完整版）
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\desktop\scripts\package-win.ps1"
+# 默认同时构建轻量版（-lite）与完整离线版（-full）；也可单传 -Flavor lite 或 -Flavor full
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\desktop\scripts\package-win.ps1" -Flavor both
 ```
 脚本自动读取根目录 `version.json` 并在 `desktop\.local\` 下使用独立临时环境打包，不污染源码与个人数据。
 

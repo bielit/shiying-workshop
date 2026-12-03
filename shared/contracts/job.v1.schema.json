@@ -166,7 +166,8 @@
             "TEMP_FULL",
             "INTAKE_PAUSED",
             "ASSET_EXPIRED",
-            "CREDENTIAL_CHANGED"
+            "CREDENTIAL_CHANGED",
+            "MEDIA_TOOLS_MISSING"
           ]
         },
         {
@@ -255,6 +256,7 @@
             "type": "object",
             "properties": {
               "ext": {"type": "string"},
+              "directFile": {"type": "boolean"},
               "vcodec": {"type": "string"},
               "acodec": {"type": "string"},
               "id": {
@@ -290,6 +292,7 @@
             "type": "object",
             "properties": {
               "ext": {"type": "string"},
+              "directFile": {"type": "boolean"},
               "acodec": {"type": "string"},
               "id": {
                 "type": "string"

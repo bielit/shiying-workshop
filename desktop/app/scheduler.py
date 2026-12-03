@@ -167,7 +167,7 @@ class Scheduler:
                 self.repo.change(job, attempt, state="completed", stage="completed")
                 self.notify("connection", result["result"])
             else:
-                self._publish(row, result["result"])
+                self._publish(row, result["result"], payload.get("ffprobe", self.ffprobe))
         except Exception as exc:
             current = self.repo.job(job)["state"]
             stage = {"publishing": "publish", "converting": "convert", "waiting_convert": "convert",
@@ -267,7 +267,7 @@ class Scheduler:
         if not remote and row["kind"] == "url":
             self.notify("preview", (row["source"], row["kind"], row["label"], items))
 
-    def _publish(self, row, result):
+    def _publish(self, row, result, ffprobe):
         job, attempt = row["id"], row["attempt"]
         if not self.repo.change(job, attempt, state="publishing", stage="publishing",
                                 expected=("converting", "waiting_convert", "downloading")):
@@ -281,15 +281,16 @@ class Scheduler:
         folder = opts.get("destination", str(self.data / "downloads"))
         title = opts.get("title", row["label"])
         if row["operation"] == "download_file":
-            publish(self.repo, job, attempt, output, folder, result["filename"], self.ffprobe,
+            publish(self.repo, job, attempt, output, folder, result["filename"], ffprobe,
                     result["sha256"], file_mime=result["mime"])
             return
-        publish(self.repo, job, attempt, output, folder, title, self.ffprobe, result["sha256"])
+        publish(self.repo, job, attempt, output, folder, title, ffprobe, result["sha256"],
+                original_extension=result.get("originalExtension"))
         if opts.get("cover") == "save" and opts.get("coverPath"):
             try:
                 cover = Path(opts["coverPath"]).resolve()
                 if cover.parent == (self.data / "covers").resolve():
-                    publish(self.repo, job, attempt, cover, folder, title + "（封面）", self.ffprobe)
+                    publish(self.repo, job, attempt, cover, folder, title + "（封面）", ffprobe)
             except Exception as exc:
                 LOG.warning("封面保存未完成：%s", type(exc).__name__)
                 self.repo.change(job, attempt, details={"coverWarning": "封面没有保存，视频已保存。"})

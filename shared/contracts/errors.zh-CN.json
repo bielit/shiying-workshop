@@ -312,6 +312,12 @@
       "message": "来源认证凭证已更新。",
       "retryable": false,
       "action": "重新提交链接"
+    },
+    "MEDIA_TOOLS_MISSING": {
+      "number": "E153",
+      "message": "当前操作需要音视频处理扩展包（用于格式转换或音画分离合并），请先一键安装后再试。",
+      "retryable": false,
+      "action": "一键安装音视频扩展包后重试"
     }
   }
 }

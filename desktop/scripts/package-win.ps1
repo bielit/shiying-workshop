@@ -1,5 +1,6 @@
 ﻿param(
-    [string]$Version
+    [string]$Version,
+    [ValidateSet('both', 'lite', 'full')] [string]$Flavor = 'both'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,12 +26,10 @@ $SourcePython = Join-Path $Desktop 'runtime\.venv\Scripts\python.exe'
 $Python = Join-Path $Venv 'Scripts\python.exe'
 $Name = '拾影工坊'
 $Launcher = '启动无界面引擎.cmd'
-$ArchiveName = "ShiyingWorkshop-v$Version.zip"
-$Archive = Join-Path $Dist $ArchiveName
+$Flavors = if ($Flavor -eq 'both') { @('lite', 'full') } else { @($Flavor) }
 $Stage = Join-Path $Build ([guid]::NewGuid().ToString('N'))
 $Output = Join-Path $Stage $Name
 $Internal = Join-Path $Output '_internal'
-$ZipTemp = Join-Path $Dist (".$ArchiveName." + [guid]::NewGuid().ToString('N') + '.tmp')
 
 function Invoke-Python([string]$Executable, [string[]]$Arguments) {
     & $Executable @Arguments
@@ -114,7 +113,7 @@ try {
         Invoke-Python $base @('-I', '-B', '-m', 'venv', $Venv)
     }
     Invoke-Python $Python @('-I', '-B', '-c', 'import sys, struct; sys.exit(not (sys.version_info[:2] == (3, 12) and struct.calcsize(chr(80)) == 8))')
-    Assert-EssentialsFfmpeg $RuntimeBin
+    if ($Flavors -contains 'full') { Assert-EssentialsFfmpeg $RuntimeBin }
 
     $pip = @('-I', '-B', '-m', 'pip', '--disable-pip-version-check', 'install', '--no-input',
         '--retries', '2', '--timeout', '30', '--only-binary=:all:', '--cache-dir',
@@ -179,9 +178,6 @@ try {
     Invoke-Python $Python @('-I', '-B', '-m', 'PyInstaller', '--distpath', $Stage,
         '--workpath', (Join-Path $Stage 'work'), $spec)
 
-    $BinOut = Join-Path $Internal 'bin'
-    [IO.Directory]::CreateDirectory($BinOut) | Out-Null
-    Copy-Item -LiteralPath @((Join-Path $RuntimeBin 'ffmpeg.exe'), (Join-Path $RuntimeBin 'ffprobe.exe')) -Destination $BinOut
     $Qt = Join-Path $Internal 'PySide6'
     Remove-ExtraQtFiles $Qt
     foreach ($asset in @('QtSvg.pyd', 'Qt6Svg.dll')) {
@@ -191,8 +187,6 @@ try {
     }
     Copy-Item -LiteralPath @((Join-Path $PSScriptRoot $Launcher), (Join-Path $Project '使用指南.txt'),
         (Join-Path $Project 'LICENSE')) -Destination $Output
-    Assert-Package $Output
-
     $compress = @'
 from pathlib import Path
 import sys
@@ -206,18 +200,39 @@ with ZipFile(archive, 'w', compression=ZIP_DEFLATED, compresslevel=9) as target:
         if file.is_file():
             target.write(file, root + '/' + file.relative_to(folder).as_posix())
 '@
-    Invoke-Python $Python @('-I', '-B', '-c', $compress, $Output, $ZipTemp, "$Name-v$Version")
-    if ([IO.File]::Exists($Archive)) {
-        [IO.File]::Replace($ZipTemp, $Archive, [NullString]::Value)
-    } else {
-        [IO.File]::Move($ZipTemp, $Archive)
+    $BinOut = Join-Path $Internal 'bin'
+    $ToolNames = @('ffmpeg.exe', 'ffprobe.exe')
+    foreach ($edition in $Flavors) {
+        if ($edition -eq 'full') {
+            [IO.Directory]::CreateDirectory($BinOut) | Out-Null
+            foreach ($tool in $ToolNames) {
+                Copy-Item -LiteralPath (Join-Path $RuntimeBin $tool) -Destination $BinOut
+            }
+        }
+        foreach ($tool in $ToolNames) {
+            $present = Test-Path -LiteralPath (Join-Path $BinOut $tool) -PathType Leaf
+            if ($present -ne ($edition -eq 'full')) { throw "发行包中的工具清单不正确：$edition / $tool" }
+        }
+        Assert-Package $Output
+        $ArchiveName = "ShiyingWorkshop-v$Version-$edition.zip"
+        $Archive = Join-Path $Dist $ArchiveName
+        $ZipTemp = Join-Path $Dist (".$ArchiveName." + [guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            Invoke-Python $Python @('-I', '-B', '-c', $compress, $Output, $ZipTemp, "$Name-v$Version")
+            if ([IO.File]::Exists($Archive)) {
+                [IO.File]::Replace($ZipTemp, $Archive, [NullString]::Value)
+            } else {
+                [IO.File]::Move($ZipTemp, $Archive)
+            }
+        } finally {
+            if (Test-Path -LiteralPath $ZipTemp -PathType Leaf) { Remove-Item -LiteralPath $ZipTemp -Force }
+        }
+        Get-Item -LiteralPath $Archive | Select-Object FullName, Length
+        Get-FileHash -LiteralPath $Archive -Algorithm SHA256
     }
-    Get-Item -LiteralPath $Archive | Select-Object FullName, Length
-    Get-FileHash -LiteralPath $Archive -Algorithm SHA256
 } finally {
     Pop-Location
     $env:PYINSTALLER_CONFIG_DIR = $OldConfig
     $env:TEMP = $OldTemp
     $env:TMP = $OldTmp
-    if (Test-Path -LiteralPath $ZipTemp -PathType Leaf) { Remove-Item -LiteralPath $ZipTemp -Force }
 }

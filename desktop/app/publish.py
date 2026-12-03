@@ -13,6 +13,10 @@ from .repository import uid, utc
 RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)$", re.I)
 TYPES = {".mp4": ("video", "video/mp4"), ".mkv": ("video", "video/x-matroska"),
          ".m4v": ("video", "video/mp4"), ".mov": ("video", "video/quicktime"),
+         ".3gp": ("video", "video/3gpp"), ".3g2": ("video", "video/3gpp2"),
+         ".flv": ("video", "video/x-flv"), ".ogv": ("video", "video/ogg"),
+         ".mpeg": ("video", "video/mpeg"), ".mpg": ("video", "video/mpeg"),
+         ".oga": ("audio", "audio/ogg"),
          ".webm": ("video", "video/webm"), ".avi": ("video", "video/x-msvideo"),
          ".ts": ("video", "video/mp2t"), ".ogg": ("audio", "audio/ogg"),
          ".opus": ("audio", "audio/ogg"), ".mka": ("audio", "audio/x-matroska"),
@@ -54,7 +58,8 @@ def commit(source, destination):
         os.link(source, destination)
 
 
-def publish(repo, job, attempt, path, folder, title, ffprobe, expected_hash=None, *, file_mime=None):
+def publish(repo, job, attempt, path, folder, title, ffprobe, expected_hash=None, *,
+            file_mime=None, original_extension=None):
     source = Path(path).resolve(strict=True)
     folder = Path(folder).resolve()
     folder.mkdir(parents=True, exist_ok=True)
@@ -67,11 +72,16 @@ def publish(repo, job, attempt, path, folder, title, ffprobe, expected_hash=None
         title = name[:-len(suffix)] if suffix else name
         kind, mime = "file", file_mime
     else:
-        suffix = source.suffix.lower()
+        suffix = "." + original_extension if original_extension else source.suffix.lower()
         kind, mime = TYPES.get(suffix, (None, None))
     if not kind:
         raise MediaError("CONTAINER")
-    if kind in ("file", "cover"):
+    if original_extension:
+        if not expected_hash or not source.stat().st_size:
+            raise MediaError("DAMAGED")
+        if title.lower().endswith(suffix):
+            title = title[:-len(suffix)]
+    if kind in ("file", "cover") or original_extension:
         duration = None
     else:
         info = probe(source, str(ffprobe))

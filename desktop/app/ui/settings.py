@@ -6,19 +6,20 @@ from pathlib import Path
 from PySide6.QtCore import Signal, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
-                               QHBoxLayout, QInputDialog, QLineEdit, QPushButton, QScrollArea, QSpinBox,
+                               QHBoxLayout, QInputDialog, QLineEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
                                QTabWidget, QVBoxLayout, QWidget)
 from shared.engine.errors import MediaError
 from shared.engine.extract import SilentLogger
 from shared.engine.policy import parse_cookies
 
-from ..config import CLOSE_MODES, FROZEN, OPEN_MODES, THEME_MODES, media_tool, relative_folder
+from ..config import CLOSE_MODES, FROZEN, OPEN_MODES, THEME_MODES, relative_folder
 from ..automation.rules import RANGES
-from ..repository import uid
+from ..repository import Conflict, uid
 from .appearance import apply_theme
 from .common import (ComboBox, button, card, confirm, files, install_wheel_guard, label, message, open_path, open_program,
                      page, style_property, valid_open_program)
 from .icons import IconLabel, bind
+from .media_tools import guide_media, media_state, update_progress
 
 MODES = {"system": "跟随系统代理", "manual": "手动填写代理地址", "direct": "直连"}
 ACCESS_MODES = {"loopback": "仅本机", "lan": "局域网", "public": "公网 HTTPS"}
@@ -186,10 +187,18 @@ class SettingsView(QWidget):
         self.add_automation_sections(self.sections[AUTOMATION][1])
 
         tools, tool_form = card()
-        tool_form.addWidget(label("本机工具", "sectionTitle"))
-        status = label("正在检查……", "muted")
-        tool_form.addWidget(status)
+        tool_form.addWidget(label("音视频扩展包", "sectionTitle"))
+        self.media_label = label("", "muted", True)
+        tool_form.addWidget(self.media_label)
+        self.media_progress = QProgressBar()
+        self.media_progress.setTextVisible(False)
+        self.media_progress.setAccessibleName("扩展包下载进度")
+        tool_form.addWidget(self.media_progress)
         actions = QHBoxLayout()
+        self.media_install = button("一键安装音视频扩展包", lambda: guide_media(self, self.ctrl), "primary")
+        self.media_remove = button("卸载扩展包释放空间", self.uninstall_tools)
+        actions.addWidget(self.media_install)
+        actions.addWidget(self.media_remove)
         actions.addWidget(button("查看组件详情", self.inspect_tools, "soft"))
         if not FROZEN:
             actions.addWidget(button("修复本地工具", repair))
@@ -197,26 +206,47 @@ class SettingsView(QWidget):
         tool_form.addLayout(actions)
         self.sections[TOOLS][1].addWidget(tools)
         self.sections[TOOLS][1].addWidget(label("拾影工坊 · 版本 " + controller.snapshot["product"]["version"], "muted"))
-        if controller.snapshot["toolsReady"]:
-            status.setText("媒体转换工具已就绪。")
-        else:
-            status.setText("媒体转换工具不完整，请重新解压便携包。" if FROZEN
-                           else "媒体转换工具不完整，请点修复。")
         for _, body in self.sections:
             body.addStretch()
         self.tabs.currentChanged.connect(self.tab_changed)
         self.ctrl.changed.connect(self.reload_preferences)
+        self.ctrl.changed.connect(self.refresh_tools)
         self.reload_preferences()
+        self.refresh_tools()
         self.refresh_cookies()
         self.update_locks()
 
     def inspect_tools(self):
+        state = media_state(self.ctrl)
         lines = []
         for name in ("ffmpeg", "ffprobe"):
-            path = media_tool(name)
-            available = "已找到" if path.is_file() else "未找到"
-            lines.append(f"{name} · {available}\n{path}")
+            lines.append(f"{name}\n{state.get(name) or '未找到'}")
         message(self, "运行组件详情", "\n\n".join(lines))
+
+    def refresh_tools(self):
+        state = media_state(self.ctrl)
+        text = state.get("sourceLabel", "正在检查……")
+        detail = state.get("error") or state.get("message")
+        if detail:
+            text += " · " + detail
+        if state.get("stage") == "download" and state.get("percent") is not None:
+            text += f" {state['percent']}%"
+        if state.get("source") == "extension" and not state.get("canUninstall") and not state.get("installing"):
+            text += " · 请等待音视频任务结束后再卸载。"
+        self.media_label.setText(text)
+        self.media_install.setVisible(not state["ready"] or state.get("installing", False))
+        self.media_install.setText("查看安装进度" if state.get("installing") else "一键安装音视频扩展包")
+        self.media_remove.setVisible(state.get("source") == "extension")
+        self.media_remove.setEnabled(state.get("canUninstall", False))
+        update_progress(self.media_progress, state)
+
+    def uninstall_tools(self):
+        if confirm(self, "卸载音视频扩展包", "卸载后可继续下载普通直链。需要格式转换或音画合并时，可以重新安装。",
+                   "卸载扩展包"):
+            try:
+                self.ctrl.command("media_tools_uninstall")
+            except (OSError, MediaError, Conflict) as exc:
+                message(self, "无法卸载扩展包", str(exc))
 
     @staticmethod
     def edit_button(text, action):

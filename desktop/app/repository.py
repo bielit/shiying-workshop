@@ -43,8 +43,8 @@ def preview_snapshot(item):
               "defaultVideo", "defaultAudio", "localCover", "sourceExt")
     snapshot = {key: item[key] for key in fields if key in item}
     for key, allowed in (
-        ("qualities", ("id", "width", "height", "fps", "hasAudio", "estimatedBytes", "ext", "vcodec", "acodec")),
-        ("audioTracks", ("id", "language", "name", "channels", "kbps", "embedded", "ext", "acodec")),
+        ("qualities", ("id", "width", "height", "fps", "hasAudio", "estimatedBytes", "ext", "vcodec", "acodec", "directFile")),
+        ("audioTracks", ("id", "language", "name", "channels", "kbps", "embedded", "ext", "acodec", "directFile")),
     ):
         snapshot[key] = [{name: track[name] for name in allowed if name in track}
                          for track in item.get(key, ())]

@@ -62,7 +62,7 @@ class ApiFixture:
     def temp_root(self):
         base = Path(os.environ.get("SHIYING_DATA_DIR") or tempfile.gettempdir())
         base.mkdir(parents=True, exist_ok=True)
-        temp = tempfile.TemporaryDirectory(dir=base)
+        temp = tempfile.TemporaryDirectory(dir=base, ignore_cleanup_errors=True)
         self.addCleanup(temp.cleanup)
         return Path(temp.name)
 

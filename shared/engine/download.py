@@ -62,6 +62,12 @@ def request_headers(headers):
     return {k:v for k,v in (headers or {}).items() if k.lower() not in ("range", "if-range")}
 
 
+def direct_track(fmt):
+    return (fmt.get("protocol", "") in ("http", "https", "") and not fmt.get("fragments")
+            and not urlsplit(fmt["url"]).path.lower().endswith((".m3u8", ".mpd"))
+            and not urlsplit(fmt.get("manifest_url") or "").path.lower().endswith((".m3u8", ".mpd")))
+
+
 def response_length(res):
     length = res.headers.get("Content-Length", "")
     return int(length) if length.isascii() and length.isdigit() else None
@@ -307,7 +313,7 @@ class Downloader:
         with path.open("rb") as src:
             if media:
                 magic = src.read(BLOCK).lstrip()
-                if magic.startswith((b"#EXTM3U", b"<?xml", b"<MPD")):
+                if magic.removeprefix(b"\xef\xbb\xbf").lstrip().startswith((b"#EXTM3U", b"<?xml", b"<MPD")):
                     raise MediaError("DAMAGED")
                 src.seek(0)
                 check_mp4(src)
