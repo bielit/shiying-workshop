@@ -85,14 +85,27 @@ class AutoJobs:
         )
         waits = []
         for name, where, args in limits:
-            rows = db.execute("SELECT created_at FROM auto_requests WHERE created_at>?" + where +
-                              " ORDER BY created_at", (now - 60, *args)).fetchall()
+            # Both order types spend from the same global, key and caller budgets.
+            values = (now - 60, *args)
+            condition = " WHERE created_at>?" + where
+            rows = db.execute("SELECT created_at FROM auto_requests" + condition +
+                              " UNION ALL SELECT created_at FROM torrent_bot_requests" + condition +
+                              " ORDER BY created_at", values * 2).fetchall()
             if len(rows) >= settings[name]:
                 waits.append(rows[len(rows) - settings[name]][0] + 60 - now)
         if waits:
             exc = MediaError("RATE_LIMIT")
             exc.retry_after = max(1, int(max(waits) + .999))
             raise exc
+
+    def rate_torrent_request(self, key, guard):
+        caller = self._hash("caller", key, "")
+        with self.repo.write() as db:
+            now = self.clock()
+            self._key(db, key)
+            db.execute("DELETE FROM torrent_bot_requests WHERE created_at<=?", (now - 60,))
+            self._rate(db, now, key, caller, guard)
+            db.execute("INSERT INTO torrent_bot_requests VALUES (?,?,?)", (now, key, caller))
 
     def _reuse(self, db, scope, reuse_hash, guard, spec, now):
         if not guard["reuseSeconds"]:

@@ -2,6 +2,7 @@ package cn.shiying.workshop
 
 import android.app.Application
 import android.net.Uri
+import android.os.Environment
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -16,6 +17,12 @@ import cn.shiying.workshop.lan.RemoteAsset
 import cn.shiying.workshop.lan.RemoteJob
 import cn.shiying.workshop.lan.SubmissionEnvelope
 import cn.shiying.workshop.lan.SubmitRequest
+import cn.shiying.workshop.torrent.MAX_TORRENT_BYTES
+import cn.shiying.workshop.torrent.TorrentAssetFile
+import cn.shiying.workshop.torrent.TorrentDiagnosisReport
+import cn.shiying.workshop.torrent.TorrentFileEntry
+import cn.shiying.workshop.torrent.TorrentPreferences
+import cn.shiying.workshop.torrent.readBounded
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +68,30 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     val recentDiagnostic = app.repo.recentDiagnostic
     val history = app.repo.history
     var queueSection by mutableStateOf(QueueSection.Downloads)
+    val torrentTasks = app.torrents.tasks
+    val torrentCollections = app.torrents.collections
+    val torrentStats = app.torrents.liveStats
+    val torrentPrefs = app.torrents.preferences
+    val torrentNotice = app.torrents.notice
+    var activeTorrentSheetId by mutableStateOf<String?>(null)
+        private set
+    var torrentRetryEpoch by mutableStateOf(0)
+        private set
+    var torrentDiagnosis by mutableStateOf<TorrentDiagnosisReport?>(null)
+        private set
+    var torrentDiagnosing by mutableStateOf(false)
+        private set
+    var torrentTrackersRefreshing by mutableStateOf(false)
+        private set
+    var torrentPrefsSaving by mutableStateOf(false)
+        private set
+    var settingsJumpTorrentEpoch by mutableStateOf(0)
+        private set
+    var expandedCollectionId by mutableStateOf<String?>(null)
+    var torrentCollectionTarget by mutableStateOf<String?>(null)
+        private set
+    var askTorrentNotifications by mutableStateOf(false)
+    private val torrentCommands = mutableStateMapOf<String, Unit>()
     var librarySection by mutableStateOf("media")
     var librarySearch by mutableStateOf("")
     var libraryTarget by mutableStateOf<String?>(null)
@@ -79,6 +110,12 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     var parserVersion by mutableStateOf<String?>(null)
         private set
     var testMessage by mutableStateOf<String?>(null)
+        private set
+    var checkingUpdate by mutableStateOf(false)
+        private set
+    var updateResult by mutableStateOf<UpdateCheckResult?>(null)
+        private set
+    var updateError by mutableStateOf<String?>(null)
         private set
     var remoteJobs by mutableStateOf(emptyList<RemoteJob>())
         private set
@@ -99,7 +136,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
 
     fun detectClipboard(text: String) {
         if (page != Page.Home || app.repo.settings.value["clipboardDetect"] == "false") return
-        val link = directDownloadUrl(text) ?: extractLinks(text).firstOrNull()?.selectedUrl ?: return
+        val link = extractMagnetLink(text) ?: directDownloadUrl(text) ?: extractLinks(text).firstOrNull()?.selectedUrl ?: return
         if (link != lastClipboardLink) {
             lastClipboardLink = link
             clipboardLink = link
@@ -111,8 +148,184 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         clipboardLink = null
         if (link != null && download != null) {
             input = link
-            if (download) probeFile(link) else parse()
+            when {
+                startsWithMagnet(link) -> addMagnet(link)
+                download -> probeFile(link)
+                else -> parse()
+            }
         }
+    }
+
+    fun addMagnet(uri: String) {
+        closeFilePreview()
+        clearHomeError()
+        scope.launch {
+            val id = torrentRequest("无法添加磁力链接，请检查链接后重试。") {
+                app.torrents.addMagnet(extractMagnetLink(uri) ?: uri.trim())
+            } ?: return@launch
+            openTorrentSheet(id)
+            askTorrentNotifications = true
+        }
+    }
+
+    fun addTorrentUri(uri: Uri) {
+        closeFilePreview()
+        clearHomeError()
+        scope.launch {
+            val id = torrentRequest("无法读取种子文件，请确认文件有效、可读取且不超过 8 MB。") {
+                val bytes = withContext(Dispatchers.IO) {
+                    require(uri.scheme in setOf("content", "file"))
+                    if (uri.scheme == "file") {
+                        val path = File(checkNotNull(uri.path)).canonicalFile.toPath()
+                        @Suppress("DEPRECATION")
+                        val shared = Environment.getExternalStorageDirectory().canonicalFile.toPath()
+                        require(path.startsWith(shared) && !path.startsWith(shared.resolve("Android")))
+                    }
+                    checkNotNull(app.contentResolver.openInputStream(uri)).use { it.readBounded(MAX_TORRENT_BYTES) }
+                }
+                try {
+                    app.torrents.addTorrentBytes(bytes, uri.lastPathSegment.orEmpty())
+                } catch (_: WorkshopException) {
+                    throw WorkshopException("这个种子文件无效或暂不支持，请从原处重新获取。")
+                }
+            } ?: return@launch
+            openTorrentSheet(id)
+        }
+    }
+
+    fun openTorrentSheet(taskId: String) { activeTorrentSheetId = taskId }
+
+    fun closeTorrentSheet() { activeTorrentSheetId = null }
+
+    fun torrentCommandPending(taskId: String): Boolean = torrentCommands.containsKey(taskId)
+
+    fun confirmTorrentSelection(taskId: String, selectedIndices: Set<Int>, destination: DownloadDestination?,
+        sequential: Boolean) = launchTorrentTask(taskId, "无法开始下载，请检查所选文件和保存位置。") {
+        app.torrents.confirmSelection(taskId, selectedIndices, destination, sequential)
+        if (activeTorrentSheetId == taskId) closeTorrentSheet()
+        queueSection = QueueSection.Torrents
+        page = Page.Queue
+        message = "已开始下载"
+        askTorrentNotifications = true
+    }
+
+    fun torrentAction(taskId: String, action: String) {
+        val fallback = when (action) {
+            "retry_metadata" -> "暂时无法重新读取清单，请查看任务当前状态。"
+            "retry_publish" -> "暂时无法重新保存，请检查保存位置和剩余空间。"
+            "resume" -> "暂时无法继续，请检查是否已有相同任务在队列中。"
+            else -> "暂时无法完成操作，请查看任务当前状态后重试。"
+        }
+        launchTorrentTask(taskId, fallback) {
+            when (action) {
+                "pause" -> app.torrents.pause(taskId)
+                "resume" -> app.torrents.resume(taskId)
+                "retry_metadata" -> {
+                    app.torrents.retryMetadata(taskId)
+                    torrentRetryEpoch++
+                }
+                "retry_publish" -> app.torrents.retryPublish(taskId)
+                "stop_seed" -> app.torrents.stopSeed(taskId)
+                "cancel" -> app.torrents.cancel(taskId)
+                "delete" -> app.torrents.delete(taskId)
+                else -> error("Unknown torrent action")
+            }
+            if (action in setOf("cancel", "delete") && activeTorrentSheetId == taskId) closeTorrentSheet()
+            if (action in setOf("resume", "retry_metadata", "retry_publish")) askTorrentNotifications = true
+        }
+    }
+
+    suspend fun loadTorrentFiles(taskId: String): List<TorrentFileEntry>? =
+        torrentRequest("暂时无法读取文件清单，请重试。") { app.torrents.listFiles(taskId) }
+
+    suspend fun loadCollectionFiles(collectionId: String): List<TorrentAssetFile>? =
+        torrentRequest("暂时无法读取合集文件，请重试。") { app.torrents.collectionFiles(collectionId) }
+
+    fun saveTorrentPreferences(prefs: TorrentPreferences) {
+        if (torrentPrefsSaving || torrentTrackersRefreshing) return
+        torrentPrefsSaving = true
+        scope.launch {
+            try {
+                torrentRequest("磁力设置未能保存，请检查填写内容后重试。") {
+                    app.torrents.updatePreferences(prefs)
+                    torrentDiagnosis = null
+                    message = "磁力设置已保存"
+                }
+            } finally {
+                torrentPrefsSaving = false
+            }
+        }
+    }
+
+    fun refreshTorrentTrackers() {
+        if (torrentTrackersRefreshing || torrentPrefsSaving) return
+        torrentTrackersRefreshing = true
+        scope.launch {
+            try {
+                torrentRequest("暂时无法更新加速节点，请检查网络后重试。") {
+                    val count = app.torrents.refreshTrackers().size
+                    message = "已更新 $count 个加速节点"
+                }
+            } finally {
+                torrentTrackersRefreshing = false
+            }
+        }
+    }
+
+    fun runTorrentDiagnosis() {
+        if (torrentDiagnosing || torrentPrefsSaving) return
+        torrentDiagnosing = true
+        torrentDiagnosis = null
+        scope.launch {
+            try {
+                torrentDiagnosis = torrentRequest("网络体检未能完成，请稍后再试。") { app.torrents.diagnoseNetwork() }
+            } finally {
+                torrentDiagnosing = false
+            }
+        }
+    }
+
+    fun openTorrentSettings() {
+        closeTorrentSheet()
+        settingsJumpTorrentEpoch++
+        page = Page.Settings
+    }
+
+    fun openTorrentCollection(collectionId: String) {
+        consumeLibraryTarget()
+        librarySearch = ""
+        expandedCollectionId = collectionId
+        torrentCollectionTarget = collectionId
+        librarySection = "torrent"
+        libraryJump++
+        page = Page.Library
+    }
+
+    fun consumeTorrentCollectionTarget() { torrentCollectionTarget = null }
+
+    private fun launchTorrentTask(taskId: String, fallback: String, block: suspend () -> Unit) {
+        if (torrentCommands.containsKey(taskId)) return
+        torrentCommands[taskId] = Unit
+        scope.launch {
+            try {
+                torrentRequest(fallback, block)
+            } finally {
+                torrentCommands.remove(taskId)
+            }
+        }
+    }
+
+    private suspend fun <T> torrentRequest(fallback: String, block: suspend () -> T): T? = try {
+        app.ready.await()
+        block()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: WorkshopException) {
+        message = error.message ?: fallback
+        null
+    } catch (_: Exception) {
+        message = fallback
+        null
     }
 
     fun closeFilePreview() {
@@ -135,10 +348,14 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun probeFile(value: String = input) {
+        if (startsWithMagnet(value)) {
+            addMagnet(value)
+            return
+        }
         if (busy) return
         val url = directDownloadUrl(value)
         if (url == null) {
-            homeError = "请粘贴一条完整的 HTTP 或 HTTPS 直链。"
+            homeError = "请粘贴一条完整的文件直链。"
             homeDiagnostic = null
             return
         }
@@ -190,6 +407,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         run("没能移除下载记录，请重试。", { app.repo.removeFileHistory(id) }) { }
 
     fun receiveShare(text: String) {
+        extractMagnetLink(text)?.let {
+            addMagnet(it)
+            return
+        }
         input = text
         homeError = null
         homeDiagnostic = null
@@ -199,6 +420,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun parse(override: List<SourceLink>? = null) {
+        if (override == null && startsWithMagnet(input)) {
+            addMagnet(input)
+            return
+        }
         if (busy && previewJob?.isActive != true) return
         val generation = ++parseGeneration
         previewJob?.cancel()
@@ -613,6 +838,24 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
                 throw e
             } catch (e: Exception) {
                 "读取失败"
+            }
+        }
+    }
+
+    fun checkUpdate() {
+        if (checkingUpdate) return
+        checkingUpdate = true
+        updateError = null
+        scope.launch {
+            try {
+                updateResult = withContext(Dispatchers.IO) { app.ready.await(); app.checkLatestRelease() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateResult = null
+                updateError = app.failure(e, "暂时无法连接更新服务器，请检查网络或代理设置，也可以直接打开项目主页查看。")
+            } finally {
+                checkingUpdate = false
             }
         }
     }

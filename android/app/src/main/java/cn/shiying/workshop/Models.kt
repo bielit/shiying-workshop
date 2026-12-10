@@ -188,12 +188,34 @@ data class OriginalFormat(val extension: String?, val videoCodec: String?, val a
 }
 
 enum class QueueSection(val label: String) {
-    Downloads("下载与转换"), Parses("解析记录");
+    Downloads("下载与转换"), Parses("解析记录"), Torrents("磁力");
 
     companion object {
         fun forKind(kind: String) = if (kind in setOf("parse", "extract", "probe_url", "probe_file")) Parses else Downloads
     }
 }
+
+internal fun startsWithMagnet(text: String): Boolean = text.trimStart().startsWith("magnet:?", ignoreCase = true)
+
+private val magnetLink = Regex(
+    """(?:^|[\s\p{Ps}\p{Pi}：:“‘「『<])(?<link>magnet:\?[^\s\p{Pe}\p{Pf}“”‘’<>"'，。；！？、]+)""",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun extractMagnetLink(text: String): String? {
+    val trimmed = text.trim()
+    if (startsWithMagnet(trimmed) && trimmed.none { it.isWhitespace() } && trimmed.length <= 8192 &&
+        isValidMagnetLink(trimmed)) return trimmed
+    val webRanges = urlPattern.findAll(trimmed).map { it.range }.toList()
+    return magnetLink.findAll(trimmed).mapNotNull { match ->
+        val link = match.groups["link"]
+        link?.takeUnless { candidate -> webRanges.any { candidate.range.first in it } }
+            ?.value?.trimEnd(',', ';', '.')
+    }.firstOrNull(::isValidMagnetLink)
+}
+
+private fun isValidMagnetLink(value: String): Boolean =
+    runCatching { cn.shiying.workshop.torrent.parseMagnet(value) }.isSuccess
 
 internal fun matchesSearch(query: String, vararg fields: String?): Boolean =
     query.isBlank() || query.trim().split(searchWords).all { word ->

@@ -11,6 +11,7 @@ cxx = "0.8.1"
 coroutines = "1.9.0"
 junit = "4.13.2"
 json = "20250107"
+libtorrent4j = "2.1.0-39"
 
 [libraries]
 compose-bom = { module = "androidx.compose:compose-bom", version.ref = "compose" }
@@ -26,6 +27,8 @@ ffmpeg-runtime = { module = "io.github.junkfood02.youtubedl-android:ffmpeg", ver
 coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 junit = { module = "junit:junit", version.ref = "junit" }
 json = { module = "org.json:json", version.ref = "json" }
+libtorrent4j = { module = "org.libtorrent4j:libtorrent4j", version.ref = "libtorrent4j" }
+libtorrent4j-android-arm64 = { module = "org.libtorrent4j:libtorrent4j-android-arm64", version.ref = "libtorrent4j" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

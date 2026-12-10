@@ -4,7 +4,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 6) {
+class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 7) {
     init { setWriteAheadLoggingEnabled(true) }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -32,10 +32,11 @@ class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 
         createDiagnosticTable(db)
         createHistoryTable(db)
         addHistoryOutcomes(db)
+        createTorrentTables(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        require(oldVersion in 1..5 && newVersion in 2..6 && oldVersion < newVersion)
+        require(oldVersion in 1..6 && newVersion in 2..7 && oldVersion < newVersion)
         if (oldVersion < 2) createDiagnosticTable(db)
         if (oldVersion < 3 && newVersion >= 3) createHistoryTable(db)
         if (oldVersion < 4 && newVersion >= 4) {
@@ -45,6 +46,34 @@ class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 
         }
         if (oldVersion < 5 && newVersion >= 5) db.execSQL("ALTER TABLE assets ADD COLUMN folder_uri TEXT")
         if (oldVersion < 6 && newVersion >= 6) addHistoryOutcomes(db)
+        if (oldVersion < 7 && newVersion >= 7) createTorrentTables(db)
+    }
+
+    private fun createTorrentTables(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE torrent_tasks(
+            id TEXT PRIMARY KEY, source_kind TEXT NOT NULL, title TEXT NOT NULL,
+            infohash_v1 TEXT, infohash_v2 TEXT, source_ref TEXT NOT NULL,
+            content_state TEXT NOT NULL, share_state TEXT NOT NULL DEFAULT 'none',
+            user_intent TEXT NOT NULL DEFAULT 'run', destination_json TEXT,
+            sequential INTEGER NOT NULL DEFAULT 0, is_private INTEGER NOT NULL DEFAULT 0,
+            is_multi_file INTEGER NOT NULL DEFAULT 0, piece_length INTEGER NOT NULL DEFAULT 0,
+            total_bytes INTEGER NOT NULL DEFAULT 0, selected_bytes INTEGER NOT NULL DEFAULT 0,
+            downloaded_bytes INTEGER NOT NULL DEFAULT 0, uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+            seeding_seconds REAL NOT NULL DEFAULT 0, policy_json TEXT NOT NULL DEFAULT '{}',
+            error_code TEXT, error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)""")
+        db.execSQL("""CREATE TABLE torrent_files(
+            task_id TEXT NOT NULL REFERENCES torrent_tasks(id) ON DELETE CASCADE,
+            file_index INTEGER NOT NULL, rel_path TEXT NOT NULL, norm_key TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL, is_pad INTEGER NOT NULL DEFAULT 0, selected INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(task_id, file_index))""")
+        db.execSQL("""CREATE TABLE torrent_collections(
+            id TEXT PRIMARY KEY, task_id TEXT, title TEXT NOT NULL, display_folder TEXT NOT NULL,
+            folder_uri TEXT, file_count INTEGER NOT NULL, total_bytes INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ok', created_at INTEGER NOT NULL)""")
+        db.execSQL("""CREATE TABLE torrent_asset_files(
+            id TEXT PRIMARY KEY, collection_id TEXT NOT NULL REFERENCES torrent_collections(id) ON DELETE CASCADE,
+            file_index INTEGER NOT NULL, rel_path TEXT NOT NULL, uri TEXT NOT NULL, mime TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ok')""")
     }
 
     fun deleteJob(db: SQLiteDatabase, jobId: String) {

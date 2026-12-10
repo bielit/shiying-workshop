@@ -27,16 +27,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import androidx.core.content.IntentCompat
 import androidx.core.view.WindowCompat
 import cn.shiying.workshop.data.LocalAsset
 import cn.shiying.workshop.lan.PairOffer
 import cn.shiying.workshop.service.MediaTaskService
+import cn.shiying.workshop.torrent.TorrentService
 import cn.shiying.workshop.ui.ChineseScannerActivity
 import cn.shiying.workshop.ui.WorkshopTheme
 import cn.shiying.workshop.ui.WorkshopUi
 import cn.shiying.workshop.ui.useWorkshopDarkTheme
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private lateinit var model: WorkshopViewModel
@@ -44,10 +50,11 @@ class MainActivity : ComponentActivity() {
     private var windowFocused by mutableStateOf(false)
     private var directoryFallback by mutableStateOf<String?>(null)
     private var cookieDomains = "x.com, twitter.com"
+    private var startMediaAfterNotification = false
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         if (!allowed) model.message = "可以在应用的队列页查看处理进度。"
-        startQueue()
+        finishNotificationPrompt()
     }
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         if (allowed) openScanner() else model.message = "相机权限未开启，可以手动输入电脑地址和配对码。"
@@ -68,6 +75,9 @@ class MainActivity : ComponentActivity() {
     }
     private val pickCookies = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) model.importCookies(uri, cookieDomains)
+    }
+    private val pickTorrent = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.addTorrentUri(uri)
     }
 
     private val pickFolder = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -94,6 +104,7 @@ class MainActivity : ComponentActivity() {
         model = ViewModelProvider(this)[WorkshopViewModel::class.java]
         cookieDomains = savedInstanceState?.getString("cookieDomains") ?: cookieDomains
         explainNotifications = savedInstanceState?.getBoolean("notificationDialog") == true
+        startMediaAfterNotification = savedInstanceState?.getBoolean("startMediaAfterNotification") == true
         if (savedInstanceState == null) receive(intent)
         setContent {
             val settings = model.app.repo.settings.collectAsState().value
@@ -107,11 +118,20 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(model.startQueue) {
                     if (model.startQueue) {
                         model.startQueue = false
-                        askForNotifications()
+                        askForNotifications(startMedia = true)
                     }
                 }
+                LaunchedEffect(model.askTorrentNotifications) {
+                    if (model.askTorrentNotifications) {
+                        model.askTorrentNotifications = false
+                        askForNotifications(startMedia = false)
+                    }
+                }
+                LaunchedEffect(model) {
+                    model.torrentNotice.collect { notice -> notice?.let { model.message = it } }
+                }
                 LaunchedEffect(model.busy) { model.consumeView() }
-                WorkshopUi(model, ::paste, ::chooseMedia, ::chooseCookies, ::scan, ::openMedia,
+                WorkshopUi(model, ::paste, ::chooseMedia, ::chooseTorrent, ::chooseCookies, ::scan, ::openMedia,
                     ::queryOpenApps, ::assetDirectory, ::openDirectory,
                     ::shareFile, ::chooseFolder, windowFocused, ::detectClipboard) { job, action ->
                     if (action == "delete") {
@@ -142,14 +162,14 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 if (explainNotifications) AlertDialog(
-                    onDismissRequest = { explainNotifications = false; startQueue() },
+                    onDismissRequest = ::finishNotificationPrompt,
                     title = { Text("在通知栏查看进度") },
-                    text = { Text("允许通知后，可以在应用外查看进度、暂停或取消任务。也可以只在应用里查看。") },
+                    text = { Text("允许通知后，可以在应用外查看进度或暂停任务。也可以只在应用里查看。") },
                     confirmButton = { TextButton(onClick = {
                         explainNotifications = false
                         notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }) { Text("允许通知") } },
-                    dismissButton = { TextButton(onClick = { explainNotifications = false; startQueue() }) {
+                    dismissButton = { TextButton(onClick = ::finishNotificationPrompt) {
                         Text("先不用")
                     } }
                 )
@@ -160,6 +180,7 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("cookieDomains", cookieDomains)
         outState.putBoolean("notificationDialog", explainNotifications)
+        outState.putBoolean("startMediaAfterNotification", startMediaAfterNotification)
         super.onSaveInstanceState(outState)
     }
 
@@ -167,6 +188,11 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         receive(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        model.app.torrents.onForeground()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -181,6 +207,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun receive(intent: Intent) {
+        if (intent.action == TorrentService.SHOW_QUEUE) {
+            model.closeTorrentSheet()
+            model.queueSection = QueueSection.Torrents
+            model.page = Page.Queue
+            return
+        }
+        if (receiveTorrent(intent)) return
         viewDownloadUrl(intent.action, intent.dataString)?.let {
             model.receiveView(it)
             return
@@ -190,6 +223,46 @@ class MainActivity : ComponentActivity() {
         val direct = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         val text = direct?.takeIf { it.isNotBlank() } ?: clipText(intent.clipData)
         model.receiveShare(text.orEmpty().take(128 * 1024))
+    }
+
+    private fun receiveTorrent(intent: Intent): Boolean {
+        if (intent.action == Intent.ACTION_VIEW && intent.scheme.equals("magnet", ignoreCase = true)) {
+            model.addMagnet(intent.dataString.orEmpty())
+            return true
+        }
+        val torrentType = intent.type in torrentMimeTypes
+        val uri = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> runCatching {
+                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            }.getOrNull()
+            else -> null
+        }
+        val file = uri?.takeIf { it.scheme in setOf("content", "file") }
+        if (file != null && (torrentType || file.lastPathSegment?.endsWith(".torrent", ignoreCase = true) == true)) {
+            model.addTorrentUri(file)
+            return true
+        }
+        if (torrentType) {
+            model.message = "没有收到可读取的种子文件。"
+            return true
+        }
+        if (file?.scheme == "content" && (intent.type == null || intent.type == "application/octet-stream")) {
+            lifecycleScope.launch {
+                val namedTorrent = withContext(Dispatchers.IO) {
+                    runCatching {
+                        contentResolver.query(file, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                            it.moveToFirst() && it.getString(0)?.endsWith(".torrent", ignoreCase = true) == true
+                        } == true
+                    }.getOrDefault(false)
+                }
+                if (namedTorrent) model.addTorrentUri(file)
+                else model.message = "没有收到可识别的种子文件。可在首页手动导入。"
+            }
+            return true
+        }
+        return false
     }
 
     private fun clipText(clip: ClipData?): String? = clip?.let {
@@ -207,6 +280,10 @@ class MainActivity : ComponentActivity() {
         pickMedia.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    }
+
+    private fun chooseTorrent() {
+        pickTorrent.launch(torrentMimeTypes + "application/octet-stream")
     }
 
     private fun chooseFolder() {
@@ -321,18 +398,32 @@ class MainActivity : ComponentActivity() {
         } else directoryFallback = target.displayPath
     }
 
-    private fun askForNotifications() {
+    private fun askForNotifications(startMedia: Boolean) {
+        if (startMedia) startMediaAfterNotification = true
+        if (explainNotifications) return
         val prefs = getPreferences(MODE_PRIVATE)
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
             !prefs.getBoolean("shownNotificationExplanation", false)) {
             prefs.edit().putBoolean("shownNotificationExplanation", true).apply()
             explainNotifications = true
-        } else startQueue()
+        } else finishNotificationPrompt()
+    }
+
+    private fun finishNotificationPrompt() {
+        explainNotifications = false
+        if (startMediaAfterNotification) {
+            startMediaAfterNotification = false
+            startQueue()
+        }
     }
 
     private fun startQueue() {
         runCatching { MediaTaskService.start(this) }.onFailure {
             model.message = "任务已排队，请回到队列并点「开始处理」。"
         }
+    }
+
+    private companion object {
+        val torrentMimeTypes = arrayOf("application/x-bittorrent", "application/bittorrent")
     }
 }

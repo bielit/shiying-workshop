@@ -3,6 +3,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QProgressBar, QScrollArea,
 from shared.engine.contracts import ERRORS
 
 from ..repository import ACTIVE, FINISHED, PARSE_OPERATIONS
+from .torrent_dialogs import COMMAND_ERRORS, select_torrent_files
 from .common import (EmptyState, add_search_icon, badge, button, card, confirm, duration, label, message,
                      page, show_diagnostic, size, speed, style_property)
 
@@ -117,14 +118,107 @@ class JobCard(QWidget):
             item.setVisible(visible[key])
 
 
+class TorrentCard(QWidget):
+    states = {"metadata": "正在获取文件清单", "awaiting_selection": "待选文件", "queued": "排队中",
+              "downloading": "正在下载", "publishing": "正在保存到成品库", "published": "已保存",
+              "failed": "任务遇到问题", "cancelled": "已取消"}
+    stop_reasons = {"stopped_manual": "手动停止", "stopped_ratio": "已达分享比", "stopped_time": "已达时限"}
+
+    def __init__(self, select, open_collection, action):
+        super().__init__()
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.pane, body = card()
+        outer.addWidget(self.pane)
+        header = QHBoxLayout()
+        self.title = label("", "sectionTitle", True)
+        self.origin = badge("", "neutral")
+        header.addWidget(self.title, 1)
+        header.addWidget(self.origin)
+        body.addLayout(header)
+        self.details = label("", "measurement", True)
+        body.addWidget(self.details)
+        self.progress = QProgressBar()
+        self.progress.setAccessibleName("磁力已校验进度")
+        self.progress.setTextVisible(False)
+        body.addWidget(self.progress)
+        self.share_status = label("", "muted", True)
+        self.error = label("", "warning", True)
+        body.addWidget(self.share_status)
+        body.addWidget(self.error)
+        actions = QHBoxLayout()
+        self.select = button("选择文件并开始", select, "primary", icon="check")
+        self.open_collection = button("去成品库查看", open_collection, "soft", icon="folder-open")
+        actions.addWidget(self.select)
+        actions.addWidget(self.open_collection)
+        self.buttons = {}
+        for key, caption, icon, role in (
+            ("stop_seed", "停止做种", "stop", "primary"), ("pause", "暂停", "pause", None),
+            ("resume", "恢复", "play", None), ("retry_metadata", "重试清单", "retry", None),
+            ("retry_publish", "重试发布", "retry", None), ("cancel", "取消任务", "stop", None),
+            ("delete", "移除记录", "trash", None),
+        ):
+            control = button(caption, lambda _, op=key: action(op), role, icon=icon)
+            self.buttons[key] = control
+            actions.addWidget(control)
+        actions.addStretch()
+        body.addLayout(actions)
+
+    def update_task(self, row, published):
+        state, share = row["contentState"], row["shareState"]
+        intent = row["userIntent"]
+        paused, seeding = intent == "pause", share == "seeding"
+        verified, total = row["wantedDone"], row["wantedTotal"]
+        percent = min(100, round(100 * verified / total)) if total else 0
+        down, up = row["downloadRate"], row["uploadRate"]
+        eta = duration(max(0, total - verified) / down * 1000) if down and total > verified else "—"
+        self.title.setText(row["title"] or "磁力与种子任务")
+        self.origin.setText("机器人待确认" if row.get("origin") == "automation" else
+                            "种子" if row["sourceKind"] == "file" else "磁力")
+        status = "已暂停" if paused else self.states.get(state, "等待处理")
+        self.details.setText(
+            f"{status} · 已选 {row.get('selectedCount', 0)} 个文件 · 已校验 {percent}% · "
+            f"下载 {speed(down)} · 上传 {speed(up)} · 已连 {row['numPeers']} 个节点 · 预计剩余 {eta}")
+        self.progress.setValue(percent)
+        self.progress.setVisible(bool(total))
+        share_text = ""
+        if seeding:
+            ratio = row["uploadedBytes"] / max(1, row["downloadedBytes"])
+            seconds = row["seedRemainingSeconds"]
+            remaining = f"最多剩余 {(seconds + 59) // 60} 分钟" if seconds is not None else "按持续做种设置运行"
+            share_text = (f"{'做种已暂停' if paused else '正在做种'} · 已回传 {size(row['uploadedBytes'])}"
+                          f" · 当前分享比 {ratio:.2f} · {remaining}")
+        elif share in self.stop_reasons:
+            share_text = "已停止做种 · " + self.stop_reasons[share]
+        elif row.get("seedMode") == "stop" and (state in ("publishing", "published") or total and percent == 100):
+            share_text = "已停止做种 · 下完即停"
+        self.share_status.setText(share_text)
+        self.share_status.setVisible(bool(share_text))
+        self.error.setText(row.get("errorMessage") or "")
+        self.error.setVisible(bool(self.error.text()))
+        self.select.setVisible(state == "awaiting_selection")
+        self.open_collection.setVisible(published)
+        running = state in ("metadata", "queued", "downloading") or seeding
+        can_cancel = state not in ("published", "publishing", "failed", "cancelled") and intent != "cancel"
+        visibility = {"stop_seed": seeding, "pause": running and intent == "run" and not seeding,
+                      "resume": paused, "retry_publish": row.get("canRetryPublish", False), "cancel": can_cancel,
+                      "retry_metadata": state == "failed" and row.get("canRetryMetadata", False),
+                      "delete": state in ("published", "failed", "cancelled") and not seeding}
+        for name, control in self.buttons.items():
+            control.setVisible(visibility[name])
+
+
 class QueueView(QWidget):
     search_finished = Signal(int, object)
 
-    def __init__(self, controller, reopen, open_asset):
+    def __init__(self, controller, reopen, open_asset, open_collection=None):
         super().__init__()
         self.ctrl = controller
         self.reopen = reopen
         self.open_asset = open_asset
+        self.open_collection = open_collection
+        self.torrent_cards = {}
+        self.located_torrent = None
         self.history_sources = set()
         self.cards, self.live = {}, {}
         self.assets_by_job = {}
@@ -172,6 +266,22 @@ class QueueView(QWidget):
             panel.addWidget(scroll)
             self.tabs.addTab(tab, title)
             self.lists[group], self.empty[group], self.clear_buttons[group] = tasks, empty, clear
+        self.torrent_tab = QWidget()
+        tab_body = QVBoxLayout(self.torrent_tab)
+        tab_body.setContentsMargins(0, 8, 0, 0)
+        self.torrent_scroll = QScrollArea()
+        self.torrent_scroll.setWidgetResizable(True)
+        content = QWidget()
+        self.torrent_list = QVBoxLayout(content)
+        self.torrent_list.setContentsMargins(0, 0, 4, 0)
+        self.torrent_list.setSpacing(12)
+        self.torrent_empty = EmptyState("queue", "暂无磁力与种子任务",
+                                        "可在首页粘贴磁力链接或选择种子文件。")
+        self.torrent_list.addWidget(self.torrent_empty)
+        self.torrent_list.addStretch()
+        self.torrent_scroll.setWidget(content)
+        tab_body.addWidget(self.torrent_scroll)
+        self.tabs.addTab(self.torrent_tab, "磁力与种子")
         layout.addWidget(self.tabs, 1)
         self.search_timer = QTimer(self, interval=120, singleShot=True)
         self.search_timer.timeout.connect(self.search_links)
@@ -218,6 +328,7 @@ class QueueView(QWidget):
     def filter_cards(self):
         term = self.search.text().strip().casefold()
         counts = dict.fromkeys(self.lists, 0)
+        self.filter_torrents(term)
         for job, (widget, row) in self.cards.items():
             fields = [row["label"], row["options"].get("title", ""), row.get("filename", ""), row.get("previewTitle", "")]
             fields.extend(asset["name"] for asset in self.assets_by_job.get(job, ()))
@@ -266,10 +377,71 @@ class QueueView(QWidget):
             self.cards[job] = widget, row
             widget.update_job(row, self.live.get(job, {}), row["source"] in self.history_sources,
                               job in self.assets_by_job)
+        self.refresh_torrents()
         if new_jobs and self.search.text().strip():
             self.filter_changed()
         else:
             self.filter_cards()
+
+    def refresh_torrents(self):
+        rows = self.ctrl.torrent_jobs()
+        active = {row["id"] for row in rows}
+        for task_id in self.torrent_cards.keys() - active:
+            widget = self.torrent_cards.pop(task_id)
+            self.torrent_list.removeWidget(widget)
+            widget.hide()
+            widget.deleteLater()
+        collections = {row["taskId"] for row in self.ctrl.torrent_collections()}
+        for row in rows:
+            task_id = row["id"]
+            if task_id not in self.torrent_cards:
+                widget = TorrentCard(lambda _, t=task_id: select_torrent_files(self, self.ctrl, t),
+                                     lambda _, t=task_id: self.open_collection(t) if self.open_collection else None,
+                                     lambda op, t=task_id: self.torrent_action(t, op))
+                self.torrent_cards[task_id] = widget
+                self.torrent_list.insertWidget(1, widget)
+            self.torrent_cards[task_id].update_task(row, task_id in collections or row["contentState"] == "published")
+        self.tabs.setTabText(self.tabs.indexOf(self.torrent_tab), f"磁力与种子（{len(rows)}）")
+
+    def filter_torrents(self, term):
+        visible = 0
+        for row in self.ctrl.torrent_jobs():
+            card = self.torrent_cards.get(row["id"])
+            if card:
+                matched = term in row["title"].casefold()
+                card.setVisible(matched)
+                visible += matched
+        self.torrent_empty.setText("没有匹配的磁力任务" if term else "暂无磁力与种子任务")
+        self.torrent_empty.description.setText("可换一个关键词，或清空搜索。"
+                                               if term else "可在首页粘贴磁力链接或选择种子文件。")
+        self.torrent_empty.setVisible(not visible)
+
+    def locate_torrent(self, task_id):
+        self.tabs.setCurrentWidget(self.torrent_tab)
+        self.search.clear()
+        if self.located_torrent in self.torrent_cards:
+            style_property(self.torrent_cards[self.located_torrent].pane, "located", False)
+        self.located_torrent = task_id
+        widget = self.torrent_cards.get(task_id)
+        if widget:
+            style_property(widget.pane, "located", True)
+            QTimer.singleShot(0, self, lambda: self.scroll_to_torrent(task_id))
+
+    def scroll_to_torrent(self, task_id):
+        widget = self.torrent_cards.get(task_id)
+        if widget:
+            self.torrent_scroll.ensureWidgetVisible(widget, 0, 14)
+
+    def torrent_action(self, task_id, action):
+        if action == "delete" and not confirm(self, "移除磁力任务记录", "磁力任务会从队列移除，已保存的成品会保留。",
+                                              "移除记录"):
+            return
+        if action == "cancel" and not confirm(self, "取消磁力任务", "取消后将停止获取清单或下载。", "取消任务"):
+            return
+        try:
+            self.ctrl.torrent_action(task_id, action)
+        except COMMAND_ERRORS as exc:
+            message(self, "操作未完成", str(exc) or "任务状态刚刚改变，请重试。")
 
     def open_job_asset(self, job):
         assets = self.assets_by_job.get(job)

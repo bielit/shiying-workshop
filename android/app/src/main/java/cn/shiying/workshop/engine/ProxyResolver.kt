@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Uri
 import cn.shiying.workshop.WorkshopException
+import cn.shiying.workshop.torrent.TorrentSystemProxy
 import org.json.JSONObject
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -38,6 +39,11 @@ data class ProxySettings(val address: String = "", val username: String = "", va
 
 class ProxyResolver(context: Context) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+
+    fun torrentStaticProxy(): TorrentSystemProxy {
+        val proxy = connectivity.defaultProxy ?: return TorrentSystemProxy()
+        return TorrentSystemProxy(proxy.host, proxy.port, proxy.pacFileUrl?.toString()?.isNotBlank() == true)
+    }
 
     fun select(uri: URI): Proxy {
         val system = connectivity.defaultProxy

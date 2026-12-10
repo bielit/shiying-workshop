@@ -11,3 +11,5 @@
 
 # OkHttp, Okio and coroutines supply consumer rules. Android supplies JSON and WebView.
 # Preserve annotated WebView methods with the default Android optimization rules.
+# Keep libtorrent4j SWIG/JNI bridge classes and native callbacks.
+-keep class org.libtorrent4j.** { *; }

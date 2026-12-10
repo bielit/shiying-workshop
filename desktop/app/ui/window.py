@@ -11,7 +11,7 @@ from .lan_view import LanView
 from .library import Library
 from .preview import Preview
 from .queue import QueueView
-from .settings import MODES, SettingsView
+from .settings import MODES, TORRENT, SettingsView
 
 NAVIGATION = (("首页抓取", "download"), ("格式转换", "convert"), ("任务队列", "queue"),
               ("成品库", "folder"), ("手机联动", "phone"), ("设置", "settings"))
@@ -54,10 +54,10 @@ class Window(QMainWindow):
         nav.addSpacing(19)
         shell.addWidget(rail)
         self.stack = QStackedWidget()
-        self.preview = Preview(controller)
+        self.preview = Preview(controller, self.locate_torrent)
         self.convert = ConvertView(controller)
         self.lan = LanView(controller)
-        self.queue = QueueView(controller, self.reopen_parse, self.open_asset)
+        self.queue = QueueView(controller, self.reopen_parse, self.open_asset, self.open_torrent_collection)
         self.library = Library(controller, self.reconvert, self.redownload)
         self.settings = SettingsView(controller, self.repair_tools)
         views = (self.preview, self.convert, self.queue, self.library, self.lan, self.settings)
@@ -94,7 +94,11 @@ class Window(QMainWindow):
         self.refresh()
 
     def active_count(self):
-        return sum(row["state"] in ACTIVE + READY for row in self.ctrl.jobs())
+        regular = sum(row["state"] in ACTIVE + READY for row in self.ctrl.jobs())
+        torrents = sum(row["contentState"] == "publishing" or (row["userIntent"] == "run" and
+                       (row["contentState"] in ("metadata", "queued", "downloading") or row["shareState"] == "seeding"))
+                       for row in self.ctrl.torrent_jobs())
+        return regular + torrents
 
     def refresh(self, *_):
         mode = MODES[self.ctrl.preferences.get("proxyMode")]
@@ -114,6 +118,22 @@ class Window(QMainWindow):
         self.navigate(self.stack.indexOf(self.library))
         if not self.library.locate(category, asset):
             message(self, "找不到成品", "该成品记录可能已经移除。")
+
+    def locate_torrent(self, task_id):
+        self.navigate(self.stack.indexOf(self.queue))
+        self.queue.locate_torrent(task_id)
+
+    def open_torrent_settings(self):
+        self.navigate(self.stack.indexOf(self.settings))
+        self.settings.tabs.setCurrentIndex(TORRENT)
+
+    def open_torrent_collection(self, task_id):
+        row = next((row for row in self.ctrl.torrent_collections() if row["taskId"] == task_id), None)
+        if row is not None:
+            self.navigate(self.stack.indexOf(self.library))
+            if self.library.locate_collection(row["id"]):
+                return
+        message(self, "找不到磁力合集", "请确认成品已保存，或在成品库查看。")
 
     def reopen_parse(self, source):
         if self.ctrl.reopen_parse(source):
@@ -145,7 +165,7 @@ class Window(QMainWindow):
             self.activate()
 
     def repair_tools(self):
-        if self.active_count():
+        if self.active_count() or self.ctrl.torrent_tools().get("installing"):
             message(self, "本机工具正在使用", "请先在任务队列暂停进行中的任务，再修复本机工具。")
             return
         box = QMessageBox(self)

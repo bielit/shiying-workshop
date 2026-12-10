@@ -28,6 +28,7 @@ import cn.shiying.workshop.matchesSearch
 import kotlinx.coroutines.delay
 import cn.shiying.workshop.WorkshopViewModel
 import cn.shiying.workshop.data.LocalAsset
+import cn.shiying.workshop.torrent.TorrentAssetFile
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -45,6 +46,29 @@ fun LibraryScreen(model: WorkshopViewModel, local: List<LocalAsset>, settings: M
     var showMediaFolders by remember { mutableStateOf(false) }
     val remote = section == "computer"
     val files = section == "file"
+    val torrent = section == "torrent"
+    val torrentCollections by model.torrentCollections.collectAsState()
+    val displayedCollections = remember(torrentCollections, model.librarySearch) {
+        torrentCollections.filter { matchesSearch(model.librarySearch, it.title) }
+    }
+    val expanded = displayedCollections.firstOrNull { torrent && it.id == model.expandedCollectionId }
+    var collectionLoadEpoch by remember(expanded?.id) { mutableIntStateOf(0) }
+    var collectionFiles by remember(expanded) { mutableStateOf<List<TorrentAssetFile>?>(null) }
+    var collectionFailed by remember(expanded) { mutableStateOf(false) }
+    LaunchedEffect(expanded, collectionLoadEpoch) {
+        collectionFailed = false
+        if (expanded != null) {
+            collectionFiles = model.loadCollectionFiles(expanded.id)
+            collectionFailed = collectionFiles == null
+        }
+    }
+    val targetCollectionIndex = displayedCollections.indexOfFirst { it.id == model.torrentCollectionTarget }
+    LaunchedEffect(torrent, model.libraryJump, targetCollectionIndex) {
+        if (torrent && targetCollectionIndex >= 0) {
+            listState.scrollToItem(targetCollectionIndex + 1)
+            model.consumeTorrentCollectionTarget()
+        }
+    }
     val displayed = remember(local, section, sort, model.librarySearch) {
         sort.apply(local.filter { it.category == section && matchesSearch(model.librarySearch, it.name, it.sourceUrl) })
     }
@@ -83,18 +107,25 @@ fun LibraryScreen(model: WorkshopViewModel, local: List<LocalAsset>, settings: M
     LazyColumn(modifier, state = listState, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for ((key, caption) in listOf("media" to "影音成品", "file" to "通用下载", "computer" to "电脑成品")) {
-                    FilterChip(selected = section == key, onClick = { model.librarySection = key; model.consumeLibraryTarget(); attempted = false },
+                for ((key, caption) in listOf("media" to "影音成品", "file" to "通用下载",
+                    "torrent" to "磁力合集", "computer" to "电脑成品")) {
+                    FilterChip(selected = section == key, onClick = {
+                        model.librarySection = key
+                        model.consumeLibraryTarget()
+                        model.consumeTorrentCollectionTarget()
+                        attempted = false
+                    },
                         label = { Text(caption) })
                 }
             }
             if (!remote) {
                 OutlinedTextField(model.librarySearch, { model.librarySearch = it; model.consumeLibraryTarget() },
-                    label = { Text("搜索成品") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    label = { Text(if (torrent) "搜索合集标题" else "搜索成品") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
                     trailingIcon = if (model.librarySearch.isNotEmpty()) {{
                         TextButton(onClick = { model.librarySearch = "" }) { Text("清空") }
                     }} else null)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!torrent) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChoiceField("排序", LibrarySort.entries.map { it.name to it.label }, sort.name, { choice ->
                         val order = LibrarySort.entries.first { it.name == choice }
                         if (files) fileSort = order else mediaSort = order
@@ -119,7 +150,52 @@ fun LibraryScreen(model: WorkshopViewModel, local: List<LocalAsset>, settings: M
                 }
             }
         }
-        if (!remote) {
+        if (torrent) {
+            if (displayedCollections.isEmpty()) item {
+                Secondary(if (model.librarySearch.isBlank()) "磁力下载保存后，会在这里按合集显示。"
+                    else "没有找到匹配的磁力合集。")
+            }
+            for (collection in displayedCollections) {
+                val isExpanded = collection.id == expanded?.id
+                item("torrent:${collection.id}") {
+                    SectionCard {
+                        Text(collection.title, style = MaterialTheme.typography.titleMedium)
+                        Secondary("${collection.fileCount} 个文件 · ${formatBytes(collection.totalBytes)}")
+                        Secondary("保存于 ${collection.displayFolder}")
+                        Secondary(formatter.format(Date(collection.createdAt)))
+                        TextButton(onClick = { model.expandedCollectionId = if (isExpanded) null else collection.id }) {
+                            Text(if (isExpanded) "收起" else "展开")
+                        }
+                    }
+                }
+                if (isExpanded) {
+                    val entries = collectionFiles
+                    if (entries.isNullOrEmpty()) item("torrent:${collection.id}:status") {
+                        when {
+                            collectionFailed -> {
+                                Problem("暂时无法读取合集文件。")
+                                TextButton(onClick = { collectionLoadEpoch++ }) { Text("重新读取") }
+                            }
+                            entries == null -> Secondary("正在读取合集文件…")
+                            else -> Secondary("这个合集里没有已保存的文件。")
+                        }
+                    }
+                    items(entries.orEmpty(), key = { "torrent-file:${it.id}" }) { file ->
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(file.relPath, style = MaterialTheme.typography.bodyLarge)
+                            Secondary(formatBytes(file.sizeBytes))
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = {
+                                    open(file.uri, file.mime, OpenCategory.fromAsset("torrent", file.mime), false, null)
+                                }) { Text("打开") }
+                                TextButton(onClick = { share(file.uri, file.mime) }) { Text("分享") }
+                            }
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            }
+        } else if (!remote) {
             if (displayed.isEmpty()) item {
                 Secondary(when {
                     model.librarySearch.isNotBlank() -> "没有找到匹配的成品。"

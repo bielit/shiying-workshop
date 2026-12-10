@@ -20,6 +20,8 @@ import cn.shiying.workshop.lan.PairingClient
 import cn.shiying.workshop.lan.RemoteAsset
 import cn.shiying.workshop.lan.SubmissionEnvelope
 import cn.shiying.workshop.lan.SubmitRequest
+import cn.shiying.workshop.torrent.TorrentCoordinator
+import cn.shiying.workshop.torrent.TorrentRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,9 +36,14 @@ import java.nio.file.LinkOption
 
 class WorkshopApp : Application() {
     val secrets by lazy { SecretStore(this) }
-    val repo by lazy { TaskRepository(TaskDb(this), secrets, ::discardJobWork) }
+    val taskDb by lazy { TaskDb(this) }
+    val repo by lazy { TaskRepository(taskDb, secrets, ::discardJobWork) }
     val publisher by lazy { MediaPublisher(this, repo) }
     val proxies by lazy { ProxyResolver(this) }
+    val torrents by lazy {
+        TorrentCoordinator(this, TorrentRepository(taskDb, repo),
+            { if (repo.settings.value["proxyMode"] == "manual") proxy() else null }, proxies::torrentStaticProxy)
+    }
     val installer by lazy { RuntimeInstaller(this, proxies) }
     val worker by lazy { WorkerProcess(installer, proxies) }
     val lan = PairingClient()
@@ -50,6 +57,7 @@ class WorkshopApp : Application() {
         io.async {
             repo.initialize()
             runCatching { publisher.recover() }
+            torrents.initialize()
         }
     }
     val presets by lazy { loadPresets(assetJson("presets.v1.json")) }
@@ -135,6 +143,8 @@ class WorkshopApp : Application() {
     suspend fun testX(): JSONObject = previews.withLock {
         worker.run(newId(), 1, networkPayload("test_connection", "https://x.com/")).result
     }
+
+    fun checkLatestRelease(): UpdateCheckResult = checkLatestRelease(BuildConfig.VERSION_NAME, proxy(), proxies)
 
     fun recordProbeFailure(url: String, kind: String, error: Exception, fallback: String): Diagnostic {
         val diagnostic = (error as? WorkshopException)?.diagnostic ?: Diagnostic(

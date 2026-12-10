@@ -51,6 +51,7 @@
             <div><h2 id="engine-status">正在读取引擎状态…</h2><p id="intake-status" class="muted"></p></div>
             <button id="intake" type="button" class="primary" data-write disabled>暂停接单</button>
           </div>
+          <p id="torrent-overview" class="muted" role="status"></p>
           <dl class="measurements">
             <div><dt>排队</dt><dd id="queued">—</dd></div>
             <div><dt>运行</dt><dd id="running">—</dd></div>
@@ -102,6 +103,7 @@
       <section id="settings" data-section hidden>
         <h1>规则与配置</h1>
         <p id="media-tools" class="muted" role="status"></p>
+        <p id="torrent-settings" class="muted" role="status"></p>
         <div class="panel block stack">
           <h2>监听与管理员凭据</h2>
           <p id="listener" class="muted"></p><p id="credentials" class="muted"></p>
@@ -123,6 +125,8 @@
           <div class="split"><h2>接单护栏</h2><p id="guard-revision" class="muted"></p></div>
           <form id="guard" class="stack">
             <div id="guard-fields" class="fields"></div>
+            <label><input name="allowMagnetIntake" type="checkbox" data-write> 允许机器人提交待确认磁力（默认关闭）</label>
+            <p class="muted">提交后要在电脑上选文件并确认，才会开始下载。</p>
             <div class="actions"><button type="submit" class="primary" data-write>保存护栏</button><button id="reload-settings" type="button">刷新配置</button></div>
           </form>
         </div>

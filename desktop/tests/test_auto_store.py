@@ -155,7 +155,7 @@ class AutoStoreTests(unittest.TestCase):
                 repo.close()
                 upgraded = Repository(db_path)
                 try:
-                    self.assertEqual(upgraded.one("PRAGMA user_version")["user_version"], 4)
+                    self.assertEqual(upgraded.one("PRAGMA user_version")["user_version"], 5)
                     self.assertEqual(upgraded.rows("PRAGMA foreign_key_check"), [])
                     self.assertEqual(upgraded.one("SELECT name FROM devices")["name"], "phone")
                     self.assertTrue(upgraded.delete_job(job))
@@ -176,7 +176,7 @@ class AutoStoreTests(unittest.TestCase):
         path = self.root / "failure.sqlite"
         Repository(path).close()
         with closing(sqlite3.connect(path)) as db, db:
-            db.execute("PRAGMA user_version=5")
+            db.execute("PRAGMA user_version=6")
         before = digest(path)
         with self.assertRaises(ValueError):
             Repository(path)

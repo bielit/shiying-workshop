@@ -30,6 +30,38 @@ $Flavors = if ($Flavor -eq 'both') { @('lite', 'full') } else { @($Flavor) }
 $Stage = Join-Path $Build ([guid]::NewGuid().ToString('N'))
 $Output = Join-Path $Stage $Name
 $Internal = Join-Path $Output '_internal'
+$TorrentWheel = 'libtorrent-2.1.3-cp312-cp312-win_amd64.whl'
+$TorrentSource = Join-Path $Local "cache\$TorrentWheel"
+$TorrentDirectory = Join-Path $Internal 'extensions\torrent'
+$TorrentBundled = Join-Path $TorrentDirectory $TorrentWheel
+
+function Assert-TorrentWheel([string]$File) {
+    $wheel = Get-Item -LiteralPath $File -Force
+    if ($wheel.PSIsContainer -or ($wheel.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $wheel.Length -ne 5002426 -or (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne
+        '9cb8cbf4dc96b9570908d3db606bd2d50cd951b9568e7b7c0fb95e13734929e9') {
+        throw '磁力离线包校验失败，请检查缓存中的文件。'
+    }
+}
+
+function Assert-TorrentPackage([string]$Edition) {
+    $items = @(Get-ChildItem -LiteralPath $Output -Recurse -Force)
+    $unexpected = @($items | Where-Object {
+        ($_.Name -match 'libtorrent' -or $_.FullName.StartsWith($TorrentDirectory + '\', [StringComparison]::OrdinalIgnoreCase)) -and
+        ($Edition -eq 'lite' -or $_.FullName -ne $TorrentBundled)
+    })
+    if ($unexpected.Count) { throw "发行包包含意外的磁力文件：$($unexpected[0].Name)" }
+    if ($Edition -eq 'lite') {
+        if (@($items | Where-Object { $_.Extension -eq '.pyd' -and $_.FullName -notin $RuntimeExtensions }).Count) {
+            throw '精简版包含额外的 .pyd 文件。'
+        }
+    } else {
+        Assert-TorrentWheel $TorrentBundled
+        if (-not (Get-Item -LiteralPath $TorrentBundled).IsReadOnly) {
+            throw '完整版的磁力离线包必须为只读。'
+        }
+    }
+}
 
 function Invoke-Python([string]$Executable, [string[]]$Arguments) {
     & $Executable @Arguments
@@ -113,7 +145,10 @@ try {
         Invoke-Python $base @('-I', '-B', '-m', 'venv', $Venv)
     }
     Invoke-Python $Python @('-I', '-B', '-c', 'import sys, struct; sys.exit(not (sys.version_info[:2] == (3, 12) and struct.calcsize(chr(80)) == 8))')
-    if ($Flavors -contains 'full') { Assert-EssentialsFfmpeg $RuntimeBin }
+    if ($Flavors -contains 'full') {
+        Assert-TorrentWheel $TorrentSource
+        Assert-EssentialsFfmpeg $RuntimeBin
+    }
 
     $pip = @('-I', '-B', '-m', 'pip', '--disable-pip-version-check', 'install', '--no-input',
         '--retries', '2', '--timeout', '30', '--only-binary=:all:', '--cache-dir',
@@ -145,7 +180,10 @@ try {
     foreach ($module in @('anyio._backends._asyncio', 'httpx', 'socksio',
             'fastapi', 'starlette', 'pydantic', 'uvicorn.logging', 'uvicorn.loops.auto',
             'uvicorn.protocols.http.auto', 'uvicorn.lifespan.on', 'desktop.app.service', 'desktop.app.daemon',
-            'desktop.app.engine_client', 'desktop.app.platform_runtime', 'PySide6.QtSvg')) {
+            'desktop.app.engine_client', 'desktop.app.platform_runtime', 'PySide6.QtSvg',
+            'desktop.app.torrent_manager', 'desktop.app.torrent_policy', 'desktop.app.torrent_publish',
+            'desktop.app.torrent_runtime', 'desktop.app.torrent_schema', 'desktop.app.torrent_tools',
+            'desktop.app.torrent_worker', 'desktop.app.ui.torrent_dialogs')) {
         $buildArgs += @('--hidden-import', $module)
     }
     foreach ($module in @(
@@ -159,6 +197,7 @@ try {
         'QtTextToSpeech', 'QtRemoteObjects', 'QtNfc', 'QtSpatialAudio', 'QtWebSockets')) {
         $buildArgs += @('--exclude-module', "PySide6.$module")
     }
+    $buildArgs += @('--exclude-module', 'libtorrent')
     # FastAPI imports the OpenTelemetry API at startup.
     foreach ($module in @('tkinter', 'unittest', 'PIL', 'Pillow', 'setuptools', 'pkg_resources')) {
         $buildArgs += @('--exclude-module', $module)
@@ -199,11 +238,19 @@ with ZipFile(archive, 'w', compression=ZIP_DEFLATED, compresslevel=9) as target:
     for file in sorted(folder.rglob('*')):
         if file.is_file():
             target.write(file, root + '/' + file.relative_to(folder).as_posix())
+            if file.parent == folder / '_internal' / 'extensions' / 'torrent':
+                target.filelist[-1].external_attr |= 1  # DOS read-only flag
 '@
+    # The frozen application needs its own Python and Qt native modules in both editions.
+    $RuntimeExtensions = @(Get-ChildItem -LiteralPath $Internal -Recurse -Force -File -Filter '*.pyd' |
+        Select-Object -ExpandProperty FullName)
     $BinOut = Join-Path $Internal 'bin'
     $ToolNames = @('ffmpeg.exe', 'ffprobe.exe')
     foreach ($edition in $Flavors) {
         if ($edition -eq 'full') {
+            [IO.Directory]::CreateDirectory($TorrentDirectory) | Out-Null
+            Copy-Item -LiteralPath $TorrentSource -Destination $TorrentBundled
+            (Get-Item -LiteralPath $TorrentBundled).IsReadOnly = $true
             [IO.Directory]::CreateDirectory($BinOut) | Out-Null
             foreach ($tool in $ToolNames) {
                 Copy-Item -LiteralPath (Join-Path $RuntimeBin $tool) -Destination $BinOut
@@ -214,6 +261,7 @@ with ZipFile(archive, 'w', compression=ZIP_DEFLATED, compresslevel=9) as target:
             if ($present -ne ($edition -eq 'full')) { throw "发行包中的工具清单不正确：$edition / $tool" }
         }
         Assert-Package $Output
+        Assert-TorrentPackage $edition
         $ArchiveName = "ShiyingWorkshop-v$Version-$edition.zip"
         $Archive = Join-Path $Dist $ArchiveName
         $ZipTemp = Join-Path $Dist (".$ArchiveName." + [guid]::NewGuid().ToString('N') + '.tmp')

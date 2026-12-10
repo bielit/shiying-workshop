@@ -194,6 +194,60 @@ class Controller(QObject):
 
         return self.io.submit(request)
 
+    def torrent_tools(self):
+        return self.snapshot.get("torrentTools", {})
+
+    def torrent_summary(self):
+        return self.snapshot.get("torrentSummary", {})
+
+    def torrent_jobs(self):
+        return self.snapshot.get("torrentJobs", [])
+
+    def torrent_job(self, task_id):
+        return next((row for row in self.torrent_jobs() if row["id"] == task_id), None)
+
+    def torrent_collections(self):
+        return self.snapshot.get("torrentCollections", [])
+
+    def torrent_tools_status(self):
+        return self.command("torrent_tools_status")
+
+    def torrent_tools_install(self, online=False):
+        return self.command("torrent_tools_install", online)
+
+    def torrent_tools_import(self, path):
+        return self.command("torrent_tools_import", str(path))
+
+    def torrent_tools_cancel(self):
+        return self.command("torrent_tools_cancel")
+
+    def torrent_tools_uninstall(self):
+        return self.command("torrent_tools_uninstall")
+
+    def torrent_add_magnet(self, uri, destination=None, reuse_active=False):
+        return self.command("torrent_add_magnet", uri, destination, reuse_active)
+
+    def torrent_add_file(self, path, destination=None, reuse_active=False):
+        return self.command("torrent_add_file", str(path), destination, reuse_active)
+
+    def torrent_list_files(self, task_id, query="", ext="", offset=0, limit=200):
+        return self.command("torrent_list_files", task_id, query, ext, offset, limit)
+
+    def torrent_confirm(self, task_id, indices, destination=None, sequential=False):
+        return self.command("torrent_confirm", task_id, indices, destination, sequential)
+
+    def torrent_action(self, task_id, action):
+        return self.command("torrent_action", task_id, action)
+
+    def torrent_list_collections(self):
+        return self.command("torrent_list_collections")
+
+    def torrent_collection_files(self, collection_id):
+        return self.command("torrent_collection_files", collection_id)
+
+    def torrent_refresh_trackers(self, persist=True):
+        return self.command("torrent_refresh_trackers", persist)
+
     def jobs(self):
         return self.snapshot["jobs"]
 

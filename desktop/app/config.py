@@ -4,6 +4,7 @@ import shutil
 from copy import deepcopy
 from pathlib import Path
 from threading import RLock
+from urllib.parse import urlsplit
 
 from shared.engine.download import FILE_GROUPS, file_extension
 from shared.engine.runtime_paths import APP_DIR, BUNDLE_DIR, FROZEN, SOURCE_ROOT
@@ -13,6 +14,16 @@ from .repository import Conflict
 
 DESKTOP = APP_DIR
 ROOT = APP_DIR if FROZEN else SOURCE_ROOT
+TORRENT_DEFAULTS = {
+    "torrentSeedMode": "moderate", "torrentShareRatio": 1.0, "torrentSeedMinutes": 30,
+    "torrentUploadLimitKbps": 1500, "torrentDownloadLimitKbps": 0, "torrentPort": 0,
+    "torrentUseProxy": False, "torrentTrackers": [], "torrentTrackersUpdatedAt": None,
+}
+TORRENT_FALLBACK_TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+)
+TORRENT_MAX_LIMIT_KBPS = 1_000_000
 DEFAULTS = {"proxyMode": "system",
             "proxyAddress": "", "lanHost": "", "lanPort": 8765, "themeMode": "system",
             "openMode": "system", "openApps": {"video": "", "audio": "", "file": ""},
@@ -25,12 +36,51 @@ DEFAULTS = {"proxyMode": "system",
                  "targetPath": "", "subfolder": name}
                 for index, (name, extensions) in enumerate(FILE_GROUPS.items(), 1)
             ] + [{"id": "other", "name": "其他", "extensions": ["*"],
-                  "targetPath": "", "subfolder": "其他"}]}
+                  "targetPath": "", "subfolder": "其他"}]} | TORRENT_DEFAULTS
 
 
 THEME_MODES = {"system": "跟随系统", "dark": "深色模式", "light": "浅色模式"}
 OPEN_MODES = {"system": "跟随系统默认应用", "ask": "每次打开时选择方式", "custom": "使用下方指定程序"}
 CLOSE_MODES = {"ask": "每次询问", "background": "关闭窗口并保留后台引擎", "stop": "退出并停止后台引擎"}
+
+
+def valid_torrent_port(value):
+    return type(value) is int and (value == 0 or 1024 <= value <= 65535)
+
+
+def valid_tracker(value):
+    if (not isinstance(value, str) or not 1 <= len(value) <= 2048 or "\\" in value
+            or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)):
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme in ("udp", "http", "https") and bool(url.hostname)
+                and url.username is None and not url.fragment
+                and (url.port is None and url.scheme != "udp" or bool(url.port)))
+    except ValueError:
+        return False
+
+
+def torrent_settings(changes, *, persisted=False):
+    validators = {
+        "torrentSeedMode": lambda v: v in ("stop", "moderate", "forever"),
+        "torrentShareRatio": lambda v: type(v) in (int, float) and 0.1 <= v <= 100.0,
+        "torrentSeedMinutes": lambda v: type(v) is int and 1 <= v <= 43200,
+        "torrentUploadLimitKbps": lambda v: type(v) is int and 0 <= v <= TORRENT_MAX_LIMIT_KBPS,
+        "torrentDownloadLimitKbps": lambda v: type(v) is int and 0 <= v <= TORRENT_MAX_LIMIT_KBPS,
+        "torrentPort": valid_torrent_port,
+        "torrentUseProxy": lambda v: type(v) is bool,
+        "torrentTrackers": lambda v: type(v) is list and all(valid_tracker(url) for url in v),
+        "torrentTrackersUpdatedAt": lambda v: v is None or type(v) in (int, float) and 0 <= v < float("inf"),
+    }
+    checked = deepcopy(TORRENT_DEFAULTS) if persisted else {}
+    for key in changes.keys() & TORRENT_DEFAULTS.keys():
+        value = changes[key]
+        if validators[key](value):
+            checked[key] = deepcopy(value)
+        elif not persisted:
+            raise ValueError(f"磁力设置无效（{key}）")
+    return checked
 
 
 def data_dir(override=None):
@@ -136,6 +186,7 @@ class Settings(SettingValues):
         self.data["destination"] = str(path.parent / "downloads")
         persisted = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
         self.data.update(persisted)
+        self.data.update(torrent_settings(persisted, persisted=True))
         if "savedPaths" not in persisted:
             self.data["savedPaths"][0]["path"] = self.data["destination"]
         for key, low, high in (("downloadThreads", 1, 16), ("downloadRetries", 0, 10)):

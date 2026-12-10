@@ -141,7 +141,7 @@ async function poll() {
     if (current === "overview") renderOverview(data);
     if (current === "queue") renderQueue(data.jobs);
     if (current === "temp") renderTemp(data);
-    if (current === "settings") renderMediaTools(data);
+    if (current === "settings") renderTools(data);
   } catch (error) {
     if (csrf && error.status) notice(error.message, true);
   } finally {
@@ -214,6 +214,7 @@ function date(value) {
 
 function renderOverview(view) {
   accepting = view.accepting;
+  $("torrent-overview").textContent = torrentStatus(view);
   $("engine-status").textContent = view.running ? "引擎正在运行" : "引擎正在停止";
   $("intake-status").textContent = accepting ? "正在接收新订单" : "已暂停接收新订单";
   $("intake").textContent = accepting ? "暂停接单" : "恢复接单";
@@ -410,7 +411,15 @@ function renderX(status) {
   updateWrites();
 }
 
-function renderMediaTools(view) {
+function torrentStatus(view) {
+  const tools = view.torrentTools;
+  if (!tools) return "";
+  const state = tools.installing ? "正在安装" : tools.ready ? "已启用" : tools.bundledAvailable ? "有离线包可启用" : "未启用";
+  return "磁力下载扩展包 · " + state + " · " + view.torrentActiveCount + " 个进行中任务";
+}
+
+function renderTools(view) {
+  $("torrent-settings").textContent = torrentStatus(view);
   const state = view.mediaTools;
   const detail = state.installing ? " · " + state.message
     + (state.percent == null ? "" : " " + state.percent + "%") : "";
@@ -418,7 +427,7 @@ function renderMediaTools(view) {
 }
 
 function applySettings(view) {
-  renderMediaTools(view);
+  renderTools(view);
   const listener = view.listener;
   const access = {loopback: "本机", lan: "局域网", public: "公网"}[listener.mode];
   const bound = listener.running ? " · " + listener.address + ":" + listener.port
@@ -429,6 +438,7 @@ function applySettings(view) {
   revision = view.guardrails.settingsRevision;
   $("guard-revision").textContent = "配置修订 " + revision;
   for (const [key] of guards) $("guard").elements[key].value = view.guardrails[key];
+  $("guard").elements.allowMagnetIntake.checked = view.guardrails.allowMagnetIntake;
   $("proxy").elements.mode.value = view.proxy.mode;
   $("proxy").elements.address.value = view.proxy.address;
 }
@@ -546,6 +556,7 @@ $("guard").onsubmit = (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const changes = Object.fromEntries(guards.map(([key]) => [key, Number(form.elements[key].value)]));
+  changes.allowMagnetIntake = form.elements.allowMagnetIntake.checked;
   mutate(async () => {
     try {
       applySettings(await request("/settings", "PATCH", {...changes, settingsRevision: revision}));

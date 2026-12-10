@@ -20,28 +20,36 @@ import cn.shiying.workshop.Page
 import cn.shiying.workshop.QueueSection
 import cn.shiying.workshop.WorkshopViewModel
 import cn.shiying.workshop.extractLinks
+import cn.shiying.workshop.startsWithMagnet
 import cn.shiying.workshop.visibleLink
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun HomeScreen(model: WorkshopViewModel, settings: Map<String, String>, paste: () -> Unit) {
+fun HomeScreen(model: WorkshopViewModel, settings: Map<String, String>, paste: () -> Unit, pickTorrent: () -> Unit) {
+    val magnetInput = startsWithMagnet(model.input)
     if (settings["clipboardDetect"] != "false" && model.clipboardLink != null) SectionCard {
-        Text("检测到剪贴板新链接", style = MaterialTheme.typography.titleMedium)
-        Secondary(visibleLink(model.clipboardLink.orEmpty()))
+        val magnet = startsWithMagnet(model.clipboardLink.orEmpty())
+        Text(if (magnet) "检测到磁力链接" else "检测到剪贴板新链接", style = MaterialTheme.typography.titleMedium)
+        if (!magnet) Secondary(visibleLink(model.clipboardLink.orEmpty()))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            TextButton(onClick = { model.useClipboard(false) }, enabled = !model.busy) { Text("解析视频") }
-            FilledTonalButton(onClick = { model.useClipboard(true) }, enabled = !model.busy) { Text("多线程直链下载") }
+            if (magnet) {
+                FilledTonalButton(onClick = { model.useClipboard(false) }) { Text("立即解析磁力") }
+            } else {
+                TextButton(onClick = { model.useClipboard(false) }, enabled = !model.busy) { Text("解析视频") }
+                FilledTonalButton(onClick = { model.useClipboard(true) }, enabled = !model.busy) { Text("多线程直链下载") }
+            }
             TextButton(onClick = { model.useClipboard(null) }) { Text("忽略") }
         }
     }
     SectionCard {
-        Text("网页或文件链接", style = MaterialTheme.typography.titleLarge)
+        Text("添加下载", style = MaterialTheme.typography.titleLarge)
+        Secondary("支持网页视频、文件直链、磁力链接或种子文件。")
         OutlinedTextField(value = model.input, onValueChange = { model.input = it },
             modifier = Modifier.fillMaxWidth(), label = { Text("链接") },
             placeholder = { Text("可以粘贴一条或多条分享文字") },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), minLines = 3, maxLines = 7,
             isError = model.homeError != null)
-        if (extractLinks(model.input).any { it.xPost }) AssistChip(onClick = {},
+        if (!magnetInput && extractLinks(model.input).any { it.xPost }) AssistChip(onClick = {},
             enabled = false, label = { Text("已识别 X 链接") })
         model.homeError?.let {
             Problem(it)
@@ -49,13 +57,16 @@ fun HomeScreen(model: WorkshopViewModel, settings: Map<String, String>, paste: (
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = paste, enabled = !model.busy) { Text("粘贴") }
-            Button(onClick = { model.parse() }, enabled = !model.busy && model.input.isNotBlank()) { Text("解析视频") }
-            FilledTonalButton(onClick = { model.probeFile() }, enabled = !model.busy && model.input.isNotBlank()) {
-                Text("检查直链")
+            Button(onClick = { if (magnetInput) model.addMagnet(model.input) else model.parse() },
+                enabled = (magnetInput || !model.busy) && model.input.isNotBlank()) {
+                Text(if (magnetInput) "解析磁力链接" else "解析视频")
             }
+            if (!magnetInput) FilledTonalButton(onClick = { model.probeFile() },
+                enabled = !model.busy && model.input.isNotBlank()) { Text("检查直链") }
+            FilledTonalButton(onClick = pickTorrent) { Text("导入种子文件") }
         }
     }
-    model.filePreview?.let { FileDownloadCard(model, it, settings) }
+    if (!magnetInput) model.filePreview?.let { FileDownloadCard(model, it, settings) }
     TextButton(onClick = {
         model.queueSection = QueueSection.Parses
         model.page = Page.Queue

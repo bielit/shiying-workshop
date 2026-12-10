@@ -124,10 +124,44 @@
                 <data android:mimeType="audio/*" />
                 <data android:mimeType="image/*" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="magnet" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/x-bittorrent" />
+                <data android:mimeType="application/bittorrent" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:pathSuffix=".torrent" />
+                <data android:pathSuffix=".TORRENT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:pathSuffix=".torrent" />
+                <data android:pathSuffix=".TORRENT" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
         </activity>
         <activity android:name=".ui.ChineseScannerActivity" android:exported="false"
             android:screenOrientation="portrait" android:theme="@style/Theme.Workshop" />
         <service android:name=".service.MediaTaskService" android:exported="false"
             android:foregroundServiceType="dataSync|mediaProcessing" />
+        <service android:name=".torrent.TorrentService" android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

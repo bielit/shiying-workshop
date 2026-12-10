@@ -134,6 +134,8 @@ dependencies {
     implementation(libs.python.runtime)
     implementation(libs.ffmpeg.runtime)
     implementation(libs.coroutines.android)
+    implementation(libs.libtorrent4j)
+    implementation(libs.libtorrent4j.android.arm64)
     testImplementation(libs.junit)
     testImplementation(libs.json)
 }

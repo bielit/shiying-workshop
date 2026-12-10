@@ -2,7 +2,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QEvent, QRectF, Qt
 from PySide6.QtGui import QImageReader, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
@@ -10,10 +10,12 @@ from shared.engine.contracts import PRESETS
 from shared.engine.errors import MediaError
 from shared.engine.presets import source_copy_format
 
-from .common import ComboBox, EmptyState, badge, button, card, duration, install_wheel_guard, label, message, page, show_diagnostic, size
+from .common import (ComboBox, EmptyState, badge, button, card, duration, files, install_wheel_guard, label,
+                     message, page, show_diagnostic, size)
 from .format_options import FIELDS, advanced_values, codec_name
 from .icons import bind
 from .media_tools import guide_media
+from .torrent_dialogs import COMMAND_ERRORS, guide_torrent, select_torrent_files
 
 FORMATS = {
     "mp4_hd": ("通用高清", "画面和声音符合要求时直接保存，更省时间"),
@@ -64,8 +66,10 @@ def format_summary(item, quality, audio):
 
 
 class Preview(QWidget):
-    def __init__(self, controller):
+    def __init__(self, controller, locate_torrent=None):
         super().__init__()
+        self.locate_torrent = locate_torrent
+        self.setAcceptDrops(True)
         install_wheel_guard()
         self.ctrl = controller
         self.rows = []
@@ -82,7 +86,9 @@ class Preview(QWidget):
         entry.addWidget(label("网页或文件链接", "sectionTitle"))
         self.input = QPlainTextEdit()
         self.input.setPlaceholderText("在此粘贴一条链接，或每行放一条链接")
-        self.input.setAccessibleName("网页或文件链接")
+        self.input.setAccessibleName("网页、文件或磁力链接")
+        self.input.viewport().installEventFilter(self)
+        self.input.installEventFilter(self)
         self.input.textChanged.connect(self.suggest_file)
         self.input.setFixedHeight(76)
         entry.addWidget(self.input)
@@ -94,9 +100,15 @@ class Preview(QWidget):
         self.diagnostic_button.hide()
         row.addWidget(self.diagnostic_button)
         row.addWidget(button("粘贴", self.input.paste, icon="clipboard"))
-        row.addWidget(button("解析网页视频", self.parse, "primary", icon="link"))
-        row.addWidget(button("多线程直链下载", self.probe_file, "soft", icon="bolt"))
+        self.parse_button = button("解析网页视频", self.parse, "primary", icon="link")
+        row.addWidget(self.parse_button)
+        self.direct_button = button("多线程直链下载", self.probe_file, "soft", icon="bolt")
+        row.addWidget(self.direct_button)
+        seed_row = QHBoxLayout()
+        seed_row.addWidget(button("选择种子文件", self.choose_torrent, icon="file-add"))
+        seed_row.addWidget(label("也可以拖入本地种子文件", "muted"), 1)
         entry.addLayout(row)
+        entry.addLayout(seed_row)
         layout.addWidget(links)
         self.file_source = self.file_info = None
         self.file_card, file_box = card()
@@ -231,8 +243,78 @@ class Preview(QWidget):
             self.file_source = data[0]
             self.show_file(*data)
 
+    @staticmethod
+    def is_magnet(text):
+        return text.startswith("magnet:?xt=")
+
+    @staticmethod
+    def dropped_torrent(event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile():
+            path = Path(urls[0].toLocalFile())
+            if path.suffix.casefold() == ".torrent":
+                return path
+        return None
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop):
+            if self.handle_torrent_drop(event):
+                return True
+        return super().eventFilter(watched, event)
+
+    def handle_torrent_drop(self, event):
+        path = self.dropped_torrent(event)
+        if path is None:
+            return False
+        event.acceptProposedAction()
+        if event.type() == QEvent.Type.Drop:
+            self.submit_torrent(path, seed_file=True)
+        return True
+
+    def dragEnterEvent(self, event):
+        if not self.handle_torrent_drop(event):
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if not self.handle_torrent_drop(event):
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if not self.handle_torrent_drop(event):
+            super().dropEvent(event)
+
+    def choose_torrent(self):
+        chosen = files(self, "选择种子文件", "种子文件 (*.torrent)")
+        if chosen:
+            self.submit_torrent(chosen[0], seed_file=True)
+
+    def submit_torrent(self, source, *, seed_file=False):
+        if not self.ctrl.torrent_tools().get("ready"):
+            guide_torrent(self, self.ctrl, lambda: self.submit_torrent(source, seed_file=seed_file))
+            return
+        try:
+            add = self.ctrl.torrent_add_file if seed_file else self.ctrl.torrent_add_magnet
+            row = add(source, reuse_active=True)
+        except COMMAND_ERRORS as exc:
+            self.show_preview_error(str(exc) or "无法读取磁力链接或种子文件，请换一个试试。", None)
+            return
+        if row.get("duplicate"):
+            message(self, "任务已在队列里", "这条磁力或种子已经添加过，将为你打开队列里的记录。")
+            if self.locate_torrent:
+                self.locate_torrent(row["id"])
+            return
+        if not seed_file and self.input.toPlainText().strip() == source:
+            self.input.clear()
+        select_torrent_files(self, self.ctrl, row["id"])
+
     def suggest_file(self):
         text = self.input.toPlainText().strip()
+        magnet = self.is_magnet(text)
+        self.parse_button.setText("解析磁力" if magnet else "解析网页视频")
+        self.direct_button.setEnabled(not magnet)
+        if magnet:
+            self.clear_notice()
+            return
         try:
             url = urlsplit(text)
         except ValueError:
@@ -334,6 +416,9 @@ class Preview(QWidget):
         text = self.input.toPlainText().strip()
         if not text:
             text = QApplication.clipboard().text().strip()
+        if self.is_magnet(text):
+            self.submit_torrent(text)
+            return
         try:
             self.show_preview_error("已加入解析队列。可在任务队列查看进展。", None)
             self.ctrl.urls(text)

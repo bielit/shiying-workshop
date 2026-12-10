@@ -10,11 +10,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
-from shared.engine.errors import MediaError
+from shared.engine.errors import MediaError, redact_diagnostic
 
 from ..lan.library import byte_range
 from ..repository import Conflict
-from .auth import COOKIE, AccessError
+from ..torrent_policy import parse_magnet
+from .auth import COOKIE, TOKEN, AccessError
 from .jobs import error_view
 from .store import instant, uuid_name
 
@@ -42,11 +43,11 @@ MESSAGES = {
 }
 
 
-def problem(status, code, *, retry=None):
+def problem(status, code, *, retry=None, message=None):
     headers = {"WWW-Authenticate": "Bearer"} if status == 401 else {}
     if retry is not None:
         headers["Retry-After"] = str(retry)
-    error = error_view(code, MESSAGES.get(code))
+    error = error_view(code, message or MESSAGES.get(code))
     if status == 429:
         error["retryable"] = True
     return JSONResponse({"error": error, "diagnostic": {
@@ -284,7 +285,7 @@ def make_app(engine, base_url, mode="loopback", *, network=None, active=lambda: 
     async def media_error(_, exc):
         status = {"RATE_LIMIT": 429, "INTAKE_PAUSED": 503, "TEMP_FULL": 503, "ASSET_EXPIRED": 410,
                   "INVALID_URL": 422, "PARAMETER": 422, "DESTINATION": 503,
-                  "DAMAGED": 410}.get(exc.code, 422)
+                  "DAMAGED": 410, "MEDIA_TOOLS_MISSING": 503}.get(exc.code, 422)
         return problem(status, exc.code, retry=getattr(exc, "retry_after", None))
 
     @app.exception_handler(Conflict)
@@ -360,6 +361,61 @@ def make_app(engine, base_url, mode="loopback", *, network=None, active=lambda: 
         bot_key(request, auth)
         await json_body(request, set())
         return await run_in_threadpool(order, request, job, True)
+
+    def authorize_torrent(key):
+        if not auth.active(key):
+            raise PermissionError
+        guard = engine.get_auto_settings()
+        if not guard["allowMagnetIntake"]:
+            return problem(403, "FORBIDDEN", message="管理员尚未开放磁力提交权限。")
+        engine.automation.rate_torrent_request(key.id, guard)
+        return None
+
+    def torrent_title(view):
+        return redact_diagnostic(TOKEN.sub("[已隐藏凭证]", view["title"]))[:160]
+
+    @app.post(AUTO + "/torrents")
+    async def submit_torrent(request: Request):
+        key = bot_key(request, auth)
+        # Report the closed guard before touching the body. Check again at admission.
+        if not engine.get_auto_settings()["allowMagnetIntake"]:
+            return problem(403, "FORBIDDEN", message="管理员尚未开放磁力提交权限。")
+        body = await json_body(request, {"magnet"})
+
+        def submit():
+            with engine.torrents.state_lock, engine.torrents.lifecycle_lock, engine.repo.lock:
+                denied = authorize_torrent(key)
+                if denied is not None:
+                    return denied
+                if not engine.get_auto_settings()["accepting"]:
+                    raise MediaError("INTAKE_PAUSED")
+                magnet = parse_magnet(body.get("magnet"))
+                if not engine.torrent_tools_status()["ready"]:
+                    return problem(503, "MEDIA_TOOLS_MISSING", message="请先在桌面启用磁力下载扩展包。")
+                view = engine.torrents.add_parsed_magnet(magnet, bot_key=key.id)
+                task_id = view["id"]
+                return JSONResponse({"taskId": task_id, "state": view["contentState"], "title": torrent_title(view),
+                                     "createdAt": instant(view["createdAt"])}, 202,
+                                    headers={"Location": f"{AUTO}/torrents/{task_id}"})
+
+        return await run_in_threadpool(submit)
+
+    @app.get(AUTO + "/torrents/{task_id}")
+    def get_torrent(request: Request, task_id: str):
+        key = bot_key(request, auth)
+        with engine.torrents.state_lock, engine.repo.lock:
+            denied = authorize_torrent(key)
+            if denied is not None:
+                return denied
+            if not uuid_name(task_id) or not engine.repo.one(
+                    "SELECT 1 FROM torrent_bot_owners WHERE task_id=? AND key_id=?", (task_id, key.id)):
+                raise KeyError(task_id)
+            view = engine.torrents._view(engine.torrents._task(task_id))
+            total = view["wantedTotal"]
+            progress = min(100, max(0, round(view["wantedDone"] * 100 / total))) if total else 0
+            return {"contentState": view["contentState"], "shareState": view["shareState"], "progress": progress,
+                    "title": torrent_title(view), "errorMessage": ("磁力任务遇到问题，请在桌面查看详情。"
+                                                                  if view["errorCode"] else None)}
 
     @app.api_route(AUTO + "/files/{asset_id}", methods=["GET", "HEAD"])
     def file(request: Request, asset_id: str):

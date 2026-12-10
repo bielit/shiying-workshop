@@ -95,7 +95,7 @@ def mount_admin(app, engine, base, mode, active):
     @app.get(ADMIN + "/overview")
     def overview(request: Request):
         admin(request)
-        return engine.auto_overview()
+        return engine.auto_overview() | torrent_status()
 
     @app.patch(ADMIN + "/intake")
     async def intake(request: Request):
@@ -180,6 +180,11 @@ def mount_admin(app, engine, base, mode, active):
 
         return await run_in_threadpool(delete)
 
+    def torrent_status():
+        state = engine.torrent_tools_status()
+        return {"torrentTools": {key: state[key] for key in ("ready", "installing", "bundledAvailable")},
+                "torrentActiveCount": engine.torrents.active_total()}
+
     def settings_view():
         with engine.settings.lock:
             guard = engine.get_auto_settings()
@@ -189,7 +194,7 @@ def mount_admin(app, engine, base, mode, active):
             proxy["address"] = ""
         return {"guardrails": guard, "listener": engine.auto_http_status(),
                 "credentials": auth.credentials(), "proxy": proxy,
-                "version": engine.product["version"], "mediaTools": engine.media_status()}
+                "version": engine.product["version"], "mediaTools": engine.media_status()} | torrent_status()
 
     @app.get(ADMIN + "/settings")
     def settings(request: Request):

@@ -29,7 +29,7 @@ import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun WorkshopUi(model: WorkshopViewModel, paste: () -> Unit, pickMedia: () -> Unit,
+fun WorkshopUi(model: WorkshopViewModel, paste: () -> Unit, pickMedia: () -> Unit, pickTorrent: () -> Unit,
     pickCookies: (String) -> Unit, scan: () -> Unit, open: (String, String, OpenCategory, Boolean, String?) -> Unit,
     queryOpenApps: (String, String?) -> List<Pair<String, String>>,
     assetDirectory: (LocalAsset) -> DirectoryTarget, openDirectory: (DirectoryTarget) -> Unit,
@@ -67,7 +67,7 @@ fun WorkshopUi(model: WorkshopViewModel, paste: () -> Unit, pickMedia: () -> Uni
                     navigationIcon = { TextButton(onClick = { model.page = Page.Home }) { Text("返回") } })
                 else TopAppBar(title = { Text(if (model.page == Page.Home) "拾影工坊" else model.page.label) }, colors = barColors)
             },
-            snackbarHost = { SnackbarHost(snackbars) },
+            snackbarHost = { if (model.activeTorrentSheetId == null) SnackbarHost(snackbars) },
             bottomBar = {
                 if (!wide && model.page != Page.Preview) NavigationBar {
                     for ((page, icon) in destinations) NavigationBarItem(
@@ -86,7 +86,7 @@ fun WorkshopUi(model: WorkshopViewModel, paste: () -> Unit, pickMedia: () -> Uni
                     val modifier = Modifier.widthIn(max = 720.dp).fillMaxSize()
                     savedPages.SaveableStateProvider(model.page.name) {
                         when (model.page) {
-                            Page.Home -> ScrollBody(modifier) { HomeScreen(model, settings, paste) }
+                            Page.Home -> ScrollBody(modifier) { HomeScreen(model, settings, paste, pickTorrent) }
                             Page.Convert -> ConvertScreen(model, pickMedia, modifier)
                             Page.Preview -> key(model.preview.firstOrNull()?.key) { PreviewScreen(model, paired, modifier) }
                             Page.Queue -> QueueScreen(model, jobs, assets, paired, localAction, modifier)
@@ -98,6 +98,9 @@ fun WorkshopUi(model: WorkshopViewModel, paste: () -> Unit, pickMedia: () -> Uni
                 }
             }
         }
+    }
+    model.activeTorrentSheetId?.let { id ->
+        key(id) { TorrentSheet(model, id, settings, snackbars) }
     }
 }
 

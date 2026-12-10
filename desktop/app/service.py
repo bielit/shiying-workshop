@@ -18,17 +18,21 @@ from shared.engine.presets import source_copy_needs_tools
 from shared.engine.runtime_paths import read_product_version
 from shared.engine.transport import Transport, proxy_url
 
-from .config import CLOSE_MODES, DEFAULTS, OPEN_MODES, THEME_MODES, Settings, data_dir
 from .automation.auth import AutoAuth
 from .automation.jobs import AutoJobs, JOB_TERMINAL
 from .automation.rules import CONSOLE, MB
 from .automation.store import instant
+from .config import (CLOSE_MODES, DEFAULTS, OPEN_MODES, THEME_MODES, TORRENT_DEFAULTS, Settings, data_dir,
+                     torrent_settings)
 from .lan.pairing import Pairing
 from .lan.server import LanServer, Network, private_networks
 from .media_tools import MediaTools
 from .platform_runtime import secret_store
 from .repository import ACTIVE, READY, Conflict, Repository
 from .scheduler import Scheduler
+from .torrent_manager import TorrentManager
+from .torrent_tools import TorrentTools
+from .update_check import check_latest_release
 
 LOG = logging.getLogger(__name__)
 EVENT_LIMIT = 256
@@ -86,8 +90,15 @@ class EngineService:
             LOG.info("任务库恢复完成")
             self.pairing = Pairing(self.repo, transform, lambda value: transform(value, decrypt=True))
             self.lan = LanServer(self.repo, self.pairing, lambda: self.settings.get("destination"))
+            self.torrents = TorrentManager(self.root, self.repo, settings=self.settings, proxy_fn=self.proxy,
+                                           destination_guard=self.automation.files.check_destination,
+                                           clock=clock, autostart=autostart)
+            self.torrent_tools = TorrentTools(
+                self.root, self.proxy, lifecycle_lock=self.torrents.lifecycle_lock,
+                before_replace=self._stop_torrent_worker_for_tools)
             self.scheduler = Scheduler(self.repo, self.payload, self.notify, host=host, data=self.root,
                                        auto=self.automation, autostart=autostart)
+            self.torrents.recover()
         except BaseException:
             if repo is None:
                 self.repo.close()
@@ -101,6 +112,9 @@ class EngineService:
             if mode == "manual":
                 proxy["url"] = self.secrets.read("proxy.dpapi") or self.settings.get("proxyAddress")
             return proxy
+
+    def check_update(self):
+        return check_latest_release(self.product["version"], self.proxy(), allow_fake_ip=self.allow_fake_ip)
 
     def media_busy(self, rows=None):
         if rows is None:
@@ -120,6 +134,20 @@ class EngineService:
     def uninstall_media(self):
         with self.scheduler.lock, self.repo.lock:
             self.media.uninstall(busy=self.media_busy())
+
+    def torrent_tools_status(self):
+        with self.torrents.lifecycle_lock:
+            return self.torrent_tools.status(busy=self.torrents.busy())
+
+    def _stop_torrent_worker_for_tools(self):
+        if self.torrents.busy():
+            raise Conflict("磁力任务正在使用扩展包")
+        self.torrents.stop_worker()
+
+    def uninstall_torrent_tools(self):
+        with self.torrents.lifecycle_lock:
+            self.torrent_tools.uninstall(busy=self.torrents.busy(),
+                                         before_remove=self.torrents.stop_worker)
 
     def notify(self, kind, value):
         if kind == "changed":
@@ -161,6 +189,11 @@ class EngineService:
         lan = self.lan_state()
         with self.settings.lock:
             settings = {key: self.settings.get(key) for key in (*DEFAULTS, "destination")}
+        with self.torrents.lifecycle_lock:
+            torrent_tools = self.torrent_tools_status()
+            torrent_summary = self.torrents.active_counts()
+        torrent_jobs = self.torrents.jobs()
+        torrent_collections = self.torrents.list_collections(check=False)
         with self.repo.lock, self.state_lock:
             rows = self.repo.snapshot()
             media = self.media_status(rows)
@@ -170,7 +203,9 @@ class EngineService:
                     "assets": {key: self.repo.assets(key) for key in ("media", "file")},
                     "history": history, "settings": settings, "lan": lan, "product": self.product,
                     "home": self.home_view(history, [row for row in rows if row["origin"] == "desktop"]),
-                    "toolsReady": media["ready"], "mediaTools": media}
+                    "toolsReady": media["ready"], "mediaTools": media,
+                    "torrentTools": torrent_tools, "torrentSummary": torrent_summary,
+                    "torrentJobs": torrent_jobs, "torrentCollections": torrent_collections}
             changed = view != self.last_snapshot
             if changed:
                 self.last_snapshot = view
@@ -190,11 +225,20 @@ class EngineService:
             "delete_job": self.delete_job, "clear_finished_jobs": self.clear_finished_jobs,
             "search_job_links": self.search_job_links,
             "asset_link": self.repo.asset_link, "remove_file_history": self.repo.remove_file_history,
-            "test_connection": self.test_connection, "set_proxy": self.set_proxy,
+            "test_connection": self.test_connection, "check_update": self.check_update, "set_proxy": self.set_proxy,
             "settings_update": self.update_settings, "import_cookies": self.import_cookies,
             "cookies": self.cookies, "export_cookies": self.export_cookies, "clear_cookies": self.clear_cookies,
             "media_tools_status": self.media_status, "media_tools_install": self.media.start,
             "media_tools_cancel": self.media.cancel, "media_tools_uninstall": self.uninstall_media,
+            "torrent_tools_status": self.torrent_tools_status, "torrent_tools_install": self.torrent_tools.start,
+            "torrent_tools_import": self.torrent_tools.import_wheel, "torrent_tools_cancel": self.torrent_tools.cancel,
+            "torrent_tools_uninstall": self.uninstall_torrent_tools,
+            "torrent_add_magnet": self.torrents.add_magnet, "torrent_add_file": self.torrents.add_file,
+            "torrent_list_files": self.torrents.list_files, "torrent_confirm": self.torrents.confirm,
+            "torrent_action": self.torrents.action, "torrent_list_collections": self.torrents.list_collections,
+            "torrent_collection_files": self.torrents.collection_files,
+            "torrent_refresh_trackers": self.torrents.refresh_trackers,
+            "torrent_diagnose_network": self.torrents.diagnose_network,
             "lan_networks": self.networks, "lan_page": self.lan_page,
             "lan_start": self.lan_start, "lan_stop": self.lan.stop,
             "pair_issue": self.pair_issue, "pair_reset": self.pairing.reset, "pair_revoke": self.pairing.revoke,
@@ -213,7 +257,7 @@ class EngineService:
         editable = {
             "destination", "themeMode", "openMode", "openApps", "closeMode", "downloadThreads",
             "downloadRetries", "autoSortBySuffix", "savedPathId", "savedPaths", "suffixRules",
-        }
+        } | TORRENT_DEFAULTS.keys()
         if not isinstance(changes, dict) or changes.keys() - editable:
             raise ValueError("设置项无效")
         for key, modes in (("themeMode", THEME_MODES), ("openMode", OPEN_MODES), ("closeMode", CLOSE_MODES)):
@@ -222,11 +266,15 @@ class EngineService:
         for key, lo, hi in (("downloadThreads", 1, 16), ("downloadRetries", 0, 10)):
             if key in changes and (type(changes[key]) is not int or not lo <= changes[key] <= hi):
                 raise ValueError("下载设置无效")
-        with self.repo.lock:
-            if changes.keys() & {"destination", "savedPathId", "savedPaths", "suffixRules", "autoSortBySuffix"}:
-                with self.settings.lock:
-                    self.automation.files.validate_settings(self.settings.data | changes)
-            self.settings.update(**changes)
+        changes = changes | torrent_settings(changes)
+        with self.torrents.state_lock:
+            with self.repo.lock:
+                if changes.keys() & {"destination", "savedPathId", "savedPaths", "suffixRules", "autoSortBySuffix"}:
+                    with self.settings.lock:
+                        self.automation.files.validate_settings(self.settings.data | changes)
+                self.settings.update(**changes)
+            if changes.keys() & {"torrentUseProxy", "torrentPort", "torrentUploadLimitKbps", "torrentDownloadLimitKbps"}:
+                self.torrents.network_changed()
 
     @staticmethod
     def networks():
@@ -265,8 +313,9 @@ class EngineService:
             self.automation.advance_credentials()
 
     def begin_stop(self, idle_only=False):
-        with self.scheduler.lock:
-            if idle_only and any(row["state"] in ACTIVE + READY for row in self.repo.snapshot()):
+        with self.scheduler.lock, self.torrents.lifecycle_lock:
+            if idle_only and (self.torrent_tools.installing or self.torrents.busy()
+                              or any(row["state"] in ACTIVE + READY for row in self.repo.snapshot())):
                 raise Conflict("本机工具正在使用")
             self.scheduler.stop_dispatch.set()
             self.scheduler.wake.set()
@@ -274,6 +323,8 @@ class EngineService:
     def close(self):
         self.begin_stop()
         self.media.close()
+        self.torrent_tools.close()
+        self.torrents.close()
         if self.auto_http:
             self.auto_http.close()
         self.lan.close()
@@ -468,17 +519,19 @@ class EngineService:
     def set_proxy(self, mode, value):
         if mode not in ("manual", "system", "direct") or not isinstance(value, str) or len(value) > 2048:
             raise ValueError("代理设置无效。")
-        with self.settings.lock:
-            old_display = display = self.settings.get("proxyAddress")
-            if mode == "manual" and (value != old_display or not value):
-                normalized = proxy_url(value)
-                parsed = urlsplit(normalized)
-                host = parsed.hostname
-                if ":" in host:
-                    host = "[" + host + "]"
-                display = f"{parsed.scheme}://{host}:{parsed.port}"
-                self.secrets.write("proxy.dpapi", normalized if parsed.username is not None else "")
-            self.settings.update(proxyMode=mode, proxyAddress=display)
+        with self.torrents.state_lock:
+            with self.settings.lock:
+                old_display = display = self.settings.get("proxyAddress")
+                if mode == "manual" and (value != old_display or not value):
+                    normalized = proxy_url(value)
+                    parsed = urlsplit(normalized)
+                    host = parsed.hostname
+                    if ":" in host:
+                        host = "[" + host + "]"
+                    display = f"{parsed.scheme}://{host}:{parsed.port}"
+                    self.secrets.write("proxy.dpapi", normalized if parsed.username is not None else "")
+                self.settings.update(proxyMode=mode, proxyAddress=display)
+            self.torrents.network_changed()
 
     def auto_proxy_test(self):
         with self.settings.lock:

@@ -22,7 +22,7 @@ from desktop.app.repository import Repository, uid
 from desktop.app.service import EngineService
 from desktop.app.ui.appearance import apply_theme
 from desktop.app.ui.common import size, speed
-from desktop.app.ui.settings import AUTOMATION, DOWNLOAD, GENERAL, NETWORK, TOOLS
+from desktop.app.ui.settings import ABOUT, AUTOMATION, DOWNLOAD, GENERAL, NETWORK, TOOLS
 from desktop.app.ui.window import Window
 from desktop.app.worker_host import NO_WINDOW
 from shared.engine.extract import catalog
@@ -553,7 +553,7 @@ class DesktopUXTests(unittest.TestCase):
         self.window.navigate(self.window.stack.indexOf(self.window.settings))
         view = self.window.settings
         self.assertEqual([view.tabs.tabText(i) for i in range(view.tabs.count())],
-                         ["常规与外观", "下载与路径", "网络与登录", "自动化与安全", "工具与版本"])
+                         ["常规与外观", "下载与路径", "网络与登录", "自动化与机器人", "工具", "磁力下载", "关于"])
         for index, field in ((GENERAL, view.theme), (DOWNLOAD, view.default_path), (NETWORK, view.mode),
                              (AUTOMATION, view.auto_accepting)):
             view.tabs.setCurrentIndex(index)
@@ -561,6 +561,8 @@ class DesktopUXTests(unittest.TestCase):
             self.assertTrue(view.bars[index][1].isEnabled())
         view.tabs.setCurrentIndex(TOOLS)
         self.assertNotIn(TOOLS, view.bars)
+        view.tabs.setCurrentIndex(ABOUT)
+        self.assertNotIn(ABOUT, view.bars)
         view.tabs.setCurrentIndex(DOWNLOAD)
         feedback, edit, save, undo = view.bars[DOWNLOAD]
         threads = view.download_spins["downloadThreads"]

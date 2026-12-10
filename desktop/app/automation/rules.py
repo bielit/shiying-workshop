@@ -20,7 +20,9 @@ RANGES = {
     "maxConcurrent": (2, 1, 8), "callerConcurrent": (1, 1, 8),
     "ttlMinutes": (60, 1, 1440), "tempQuotaMb": (2048, 100, 51200),
 }
-DEFAULTS = {key: bounds[0] for key, bounds in RANGES.items()} | {"accepting": True}
+DEFAULTS = {key: bounds[0] for key, bounds in RANGES.items()} | {
+    "accepting": True, "allowMagnetIntake": False,
+}
 REJECTIONS = frozenset({
     "DURATION_EXCEEDED", "DURATION_UNKNOWN", "LIVE", "SIZE_UNACHIEVABLE",
     "FILE_TOO_LARGE", "SELECTION_REQUIRED", "DESTINATION",
@@ -34,7 +36,7 @@ def settings_values(values, *, persisted=False):
     for key, value in values.items():
         if key not in DEFAULTS:
             continue
-        if key == "accepting":
+        if key in ("accepting", "allowMagnetIntake"):
             valid = type(value) is bool
         else:
             _, low, high = RANGES[key]

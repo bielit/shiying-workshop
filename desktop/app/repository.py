@@ -13,6 +13,7 @@ from threading import RLock
 from shared.engine.download import digest
 
 from .automation import SCHEMA
+from .torrent_schema import TORRENT_SCHEMA
 
 ACTIVE = ("probing", "downloading", "converting", "publishing", "pausing", "cancelling", "waiting_convert")
 READY = ("queued", "retry_wait")
@@ -64,7 +65,7 @@ class Repository:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=5000")
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, 4):
+        if version not in (0, 1, 2, 3, 4, 5):
             self.db.close()
             raise ValueError("任务记录版本不兼容，请更新拾影工坊")
         try:
@@ -73,6 +74,8 @@ class Repository:
                 self._legacy_schema()
             if version < 4:
                 self._migrate_automation(Path(path))
+            if version < 5:
+                self._migrate_torrent(Path(path))
             with self.write() as db:
                 db.execute("CREATE TABLE IF NOT EXISTS home_outcome (slot INTEGER PRIMARY KEY, job TEXT NOT NULL)")
         except BaseException:
@@ -123,7 +126,9 @@ class Repository:
         """)
         if self.db.execute("PRAGMA user_version").fetchone()[0] < 3:
             with self.write() as db:
-                db.execute("BEGIN")
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("PRAGMA user_version").fetchone()[0] >= 3:
+                    return
                 if "category" not in {row[1] for row in db.execute("PRAGMA table_info(assets)")}:
                     db.execute("ALTER TABLE assets ADD COLUMN category TEXT NOT NULL DEFAULT 'media'")
                 # Keep the original job ID for asset identity and the source for link lookup.
@@ -145,7 +150,7 @@ class Repository:
     def _migrate_automation(self, path):
         with self.write() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("PRAGMA user_version").fetchone()[0] == 4:
+            if db.execute("PRAGMA user_version").fetchone()[0] >= 4:
                 return
             # The writer prevents other commits while a separate read connection backs up v3.
             fd, name = tempfile.mkstemp(prefix=path.name + ".v3-", suffix=".backup", dir=path.parent)
@@ -165,6 +170,31 @@ class Repository:
             if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise sqlite3.IntegrityError("SQLite migration foreign key check failed")
             db.execute("PRAGMA user_version=4")
+
+    def _migrate_torrent(self, path):
+        with self.write() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("PRAGMA user_version").fetchone()[0] == 5:
+                return
+            fd, name = tempfile.mkstemp(prefix=path.name + ".v4-", suffix=".backup", dir=path.parent)
+            os.close(fd)
+            backup = Path(name)
+            source_uri = path.resolve().as_uri() + "?mode=ro"
+            try:
+                with (closing(sqlite3.connect(source_uri, uri=True)) as source,
+                      closing(sqlite3.connect(backup)) as target):
+                    source.backup(target)
+                    if (target.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete"
+                            or target.execute("PRAGMA integrity_check").fetchall() != [("ok",)]):
+                        raise sqlite3.DatabaseError("SQLite backup integrity check failed")
+            except BaseException:
+                backup.unlink(missing_ok=True)
+                raise
+            for statement in TORRENT_SCHEMA:
+                db.execute(statement)
+            if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise sqlite3.IntegrityError("SQLite migration foreign key check failed")
+            db.execute("PRAGMA user_version=5")
 
     @contextmanager
     def write(self):

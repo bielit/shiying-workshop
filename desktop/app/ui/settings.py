@@ -1,25 +1,30 @@
 import re
 import threading
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Signal, QUrl
+from PySide6.QtCore import Qt, Signal, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
-                               QHBoxLayout, QInputDialog, QLineEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+                               QHBoxLayout, QInputDialog, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
                                QTabWidget, QVBoxLayout, QWidget)
 from shared.engine.errors import MediaError
 from shared.engine.extract import SilentLogger
 from shared.engine.policy import parse_cookies
 
-from ..config import CLOSE_MODES, FROZEN, OPEN_MODES, THEME_MODES, relative_folder
+from ..config import (CLOSE_MODES, FROZEN, OPEN_MODES, THEME_MODES, TORRENT_DEFAULTS, TORRENT_MAX_LIMIT_KBPS,
+                      relative_folder, valid_torrent_port)
 from ..automation.rules import RANGES
 from ..repository import Conflict, uid
+from ..torrent_policy import MAX_TRACKERS, PUBLIC_TRACKERS, filter_trackers
+from ..update_check import PROJECT_URL, RELEASES_URL
 from .appearance import apply_theme
 from .common import (ComboBox, button, card, confirm, files, install_wheel_guard, label, message, open_path, open_program,
                      page, style_property, valid_open_program)
 from .icons import IconLabel, bind
 from .media_tools import guide_media, media_state, update_progress
+from .torrent_dialogs import COMMAND_ERRORS, guide_torrent, tools_action, tools_description
 
 MODES = {"system": "跟随系统代理", "manual": "手动填写代理地址", "direct": "直连"}
 ACCESS_MODES = {"loopback": "仅本机", "lan": "局域网", "public": "公网 HTTPS"}
@@ -30,18 +35,23 @@ GUARD_LABELS = {
     "maxConcurrent": "自动化总并发", "callerConcurrent": "每来源并发",
     "ttlMinutes": "临时区有效期（分钟）", "tempQuotaMb": "临时区总容量（MB）",
 }
-SECTIONS = ("常规与外观", "下载与路径", "网络与登录", "自动化与安全", "工具与版本")
-GENERAL, DOWNLOAD, NETWORK, AUTOMATION, TOOLS = range(len(SECTIONS))
+SECTIONS = ("常规与外观", "下载与路径", "网络与登录", "自动化与机器人", "工具", "磁力下载", "关于")
+GENERAL, DOWNLOAD, NETWORK, AUTOMATION, TOOLS, TORRENT, ABOUT = range(len(SECTIONS))
+READONLY_SECTIONS = {TOOLS: "本机工具 · 只读", ABOUT: "关于拾影工坊 · 只读"}
 PREFERENCE_KEYS = {
     GENERAL: ("themeMode", "closeMode", "openMode", "openApps"),
     DOWNLOAD: ("destination", "downloadThreads", "downloadRetries", "autoSortBySuffix",
                "savedPathId", "savedPaths", "suffixRules"),
     NETWORK: ("proxyMode", "proxyAddress"),
+    TORRENT: tuple(TORRENT_DEFAULTS),
 }
 
 
 class SettingsView(QWidget):
     browser_result = Signal(object)
+    tracker_result = Signal(object)
+    torrent_diagnosis_result = Signal(object)
+    update_check_result = Signal(object)
 
     def __init__(self, controller, repair):
         super().__init__()
@@ -57,6 +67,11 @@ class SettingsView(QWidget):
         self.key_draft = []
         self.auto_original = None
         self.original_selection = ()
+        self.tracker_request = None
+        self.latest_release_url = RELEASES_URL
+        self.tracker_result.connect(self.trackers_received, Qt.ConnectionType.QueuedConnection)
+        self.torrent_diagnosis_result.connect(self.torrent_diagnosis_received, Qt.ConnectionType.QueuedConnection)
+        self.update_check_result.connect(self.update_check_received, Qt.ConnectionType.QueuedConnection)
         pane, layout = page("设置", "管理界面外观、保存位置、网络和本机工具。")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -80,9 +95,9 @@ class SettingsView(QWidget):
             tools.setContentsMargins(12, 6, 8, 6)
             marker = IconLabel("lock", 16, "normal")
             tools.addWidget(marker)
-            feedback = label("本机工具 · 只读" if index == TOOLS else "", "muted", True)
+            feedback = label(READONLY_SECTIONS.get(index, ""), "muted", True)
             tools.addWidget(feedback, 1)
-            if index != TOOLS:
+            if index not in READONLY_SECTIONS:
                 edit = button("编辑", lambda _, i=index: self.begin_edit(i), icon="edit")
                 save = button("确认更改", self.save_edit, "soft", icon="check")
                 undo = button("撤销", self.discard_edit, "undo", icon="undo")
@@ -185,6 +200,7 @@ class SettingsView(QWidget):
         self.browser_result.connect(self.browser_finished)
 
         self.add_automation_sections(self.sections[AUTOMATION][1])
+        self.add_torrent_settings(self.sections[TORRENT][1])
 
         tools, tool_form = card()
         tool_form.addWidget(label("音视频扩展包", "sectionTitle"))
@@ -205,7 +221,8 @@ class SettingsView(QWidget):
         actions.addStretch()
         tool_form.addLayout(actions)
         self.sections[TOOLS][1].addWidget(tools)
-        self.sections[TOOLS][1].addWidget(label("拾影工坊 · 版本 " + controller.snapshot["product"]["version"], "muted"))
+        self.add_torrent_tools(self.sections[TOOLS][1])
+        self.add_about_section(self.sections[ABOUT][1])
         for _, body in self.sections:
             body.addStretch()
         self.tabs.currentChanged.connect(self.tab_changed)
@@ -223,6 +240,102 @@ class SettingsView(QWidget):
             lines.append(f"{name}\n{state.get(name) or '未找到'}")
         message(self, "运行组件详情", "\n\n".join(lines))
 
+    def add_about_section(self, layout):
+        version = self.ctrl.snapshot["product"]["version"]
+        info, body = card()
+        body.addWidget(label("关于拾影工坊", "sectionTitle"))
+        body.addWidget(label(f"当前版本：v{version}"))
+        body.addWidget(label("本地优先的视频、文件与磁力下载和格式转换工具。", "muted", True))
+        project_url = label(f"项目地址：{PROJECT_URL}", "muted", True)
+        project_url.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        body.addWidget(project_url)
+        self.about_copy_status = label("", "muted", True)
+        self.about_copy_status.hide()
+        body.addWidget(self.about_copy_status)
+        links = QHBoxLayout()
+        links.addWidget(button("打开项目主页", lambda: QDesktopServices.openUrl(QUrl(PROJECT_URL)), "soft"))
+        links.addWidget(button("复制项目地址", self.copy_project_url, icon="copy"))
+        links.addStretch()
+        body.addLayout(links)
+        layout.addWidget(info)
+
+        update, update_body = card()
+        update_body.addWidget(label("版本更新", "sectionTitle"))
+        update_body.addWidget(label("点击检查公开项目页是否有新版本发布，发现新版后可一键前往下载页。", "muted", True))
+        actions = QHBoxLayout()
+        self.check_update_button = button("检查更新", self.start_update_check, "primary")
+        self.open_release_button = button("前往下载页", self.open_latest_release, "soft")
+        self.open_release_button.hide()
+        actions.addWidget(self.check_update_button)
+        actions.addWidget(self.open_release_button)
+        actions.addStretch()
+        update_body.addLayout(actions)
+        self.update_status = label("尚未检查更新。", "muted", True)
+        update_body.addWidget(self.update_status)
+        self.update_notes = label("", "muted", True)
+        self.update_notes.hide()
+        update_body.addWidget(self.update_notes)
+        layout.addWidget(update)
+
+    def copy_project_url(self):
+        QApplication.clipboard().setText(PROJECT_URL)
+        self.about_copy_status.setText("已复制项目地址到剪贴板。")
+        self.about_copy_status.show()
+
+    def open_latest_release(self):
+        QDesktopServices.openUrl(QUrl(self.latest_release_url or RELEASES_URL))
+
+    def start_update_check(self):
+        if not self.check_update_button.isEnabled():
+            return
+        self.check_update_button.setEnabled(False)
+        self.check_update_button.setText("正在检查更新…")
+        self.open_release_button.hide()
+        self.update_notes.hide()
+        self.update_status.setText("正在连接项目发布页核对最新版本…")
+        try:
+            future = self.ctrl.command_future("check_update", prepare=lambda result: result)
+            future.add_done_callback(self.notify_update_check)
+        except Exception:
+            self.update_check_received(None)
+
+    def notify_update_check(self, future):
+        try:
+            self.update_check_result.emit(future)
+        except RuntimeError:
+            return
+
+    def update_check_received(self, future):
+        self.check_update_button.setEnabled(True)
+        self.check_update_button.setText("检查更新")
+        try:
+            data = future.result() if future is not None else None
+            if not isinstance(data, dict) or not data.get("latestVersion"):
+                raise ValueError("暂时无法获取最新版本信息，请稍后重试。")
+        except Exception as exc:
+            self.latest_release_url = RELEASES_URL
+            self.open_release_button.setText("打开发布页查看")
+            self.open_release_button.show()
+            self.update_notes.hide()
+            self.update_status.setText(str(exc) or "暂时无法连接更新服务器，请检查网络或代理后重试。")
+            return
+        self.latest_release_url = data.get("releaseUrl") or RELEASES_URL
+        latest = data["latestVersion"]
+        published = f"（发布于 {data['publishedDate']}）" if data.get("publishedDate") else ""
+        if data.get("hasUpdate"):
+            self.update_status.setText(f"发现新版本 v{latest}{published}，可点击下方按钮前往下载页。")
+            self.open_release_button.setText("前往下载页")
+            self.open_release_button.show()
+            if data.get("notes"):
+                self.update_notes.setText("更新说明：\n" + data["notes"])
+                self.update_notes.show()
+            else:
+                self.update_notes.hide()
+        else:
+            self.update_status.setText(f"当前已是最新版本（v{data.get('currentVersion') or latest}）。")
+            self.open_release_button.hide()
+            self.update_notes.hide()
+
     def refresh_tools(self):
         state = media_state(self.ctrl)
         text = state.get("sourceLabel", "正在检查……")
@@ -239,6 +352,7 @@ class SettingsView(QWidget):
         self.media_remove.setVisible(state.get("source") == "extension")
         self.media_remove.setEnabled(state.get("canUninstall", False))
         update_progress(self.media_progress, state)
+        self.refresh_torrent_tools()
 
     def uninstall_tools(self):
         if confirm(self, "卸载音视频扩展包", "卸载后可继续下载普通直链。需要格式转换或音画合并时，可以重新安装。",
@@ -247,6 +361,226 @@ class SettingsView(QWidget):
                 self.ctrl.command("media_tools_uninstall")
             except (OSError, MediaError, Conflict) as exc:
                 message(self, "无法卸载扩展包", str(exc))
+
+    def add_torrent_tools(self, layout):
+        pane, body = card()
+        body.addWidget(label("磁力下载扩展包（约 4.8 MB）", "sectionTitle"))
+        self.torrent_tools_text = label("", "muted", True)
+        body.addWidget(self.torrent_tools_text)
+        actions = QHBoxLayout()
+        self.torrent_install = button("", lambda: guide_torrent(self, self.ctrl), "primary", icon="download")
+        self.torrent_import = button("导入本地离线包（.whl）",
+                                     lambda: guide_torrent(self, self.ctrl, import_now=True), icon="file-add")
+        self.torrent_uninstall = button("卸载磁力扩展包", self.uninstall_torrent_tools, icon="trash")
+        for control in (self.torrent_install, self.torrent_import, self.torrent_uninstall):
+            actions.addWidget(control)
+        actions.addStretch()
+        body.addLayout(actions)
+        layout.addWidget(pane)
+
+    def refresh_torrent_tools(self):
+        state = self.ctrl.torrent_tools()
+        ready, active = state.get("ready", False), state.get("installing", False)
+        self.torrent_tools_text.setText(tools_description(state))
+        self.torrent_install.setText(tools_action(state))
+        self.torrent_install.setVisible(not ready or active)
+        self.torrent_import.setVisible(not ready and not active)
+        self.torrent_uninstall.setVisible(ready and not active)
+        self.torrent_uninstall.setEnabled(state.get("canUninstall", False))
+        self.torrent_uninstall.setToolTip("" if self.torrent_uninstall.isEnabled() else "请先停止正在运行的磁力任务。")
+
+    def uninstall_torrent_tools(self):
+        if not confirm(self, "卸载磁力下载扩展包", "卸载后暂时无法解析磁力或种子，已保存的成品会保留。",
+                       "卸载扩展包"):
+            return
+        try:
+            self.ctrl.torrent_tools_uninstall()
+        except COMMAND_ERRORS as exc:
+            message(self, "无法卸载磁力扩展包", str(exc) or "请先停止正在运行的磁力任务。")
+
+    def add_torrent_settings(self, layout):
+        self.add_torrent_diagnosis(layout)
+        pane, body = card()
+        body.addWidget(label("下载与做种", "sectionTitle"))
+        body.addWidget(label("下载时会礼貌地回传已收到的文件片段。上传限速也适用于下载期间，"
+                             "做种模式决定下载完成后如何继续回传。", "muted", True))
+        form = QFormLayout()
+        self.seed_mode = ComboBox()
+        for mode, caption in (("moderate", "适度回馈"), ("stop", "下完即停"), ("forever", "持续做种")):
+            self.seed_mode.addItem(caption, mode)
+        form.addRow("做种模式", self.seed_mode)
+        self.seed_mode.currentIndexChanged.connect(self.update_seed_controls)
+        ratio = QDoubleSpinBox()
+        ratio.setRange(0.1, 100.0)
+        ratio.setDecimals(2)
+        ratio.setSingleStep(0.1)
+        self.torrent_spins = {"torrentShareRatio": ratio}
+        form.addRow("分享比上限", ratio)
+        for key, caption, minimum, maximum in (
+            ("torrentSeedMinutes", "最长做种时间（分钟）", 1, 43200),
+            ("torrentUploadLimitKbps", "全局上传限速（KB/s）", 0, TORRENT_MAX_LIMIT_KBPS),
+            ("torrentDownloadLimitKbps", "全局下载限速（KB/s，0 不限）", 0, TORRENT_MAX_LIMIT_KBPS),
+            ("torrentPort", "磁力连接端口（0 自动）", 0, 65535),
+        ):
+            control = QSpinBox()
+            control.setRange(minimum, maximum)
+            form.addRow(caption, control)
+            self.torrent_spins[key] = control
+        self.torrent_proxy = QCheckBox("使用软件的代理设置")
+        form.addRow("连接方式", self.torrent_proxy)
+        form.addRow("", label("默认直接联网，更快找到下载节点，也不占用代理流量。如需使用代理，请勾选此项。", "muted", True))
+        body.addLayout(form)
+        layout.addWidget(pane)
+
+        pane, body = card()
+        body.addWidget(label("公开加速节点", "sectionTitle"))
+        body.addWidget(label("每行填写一个公开节点地址。获取磁力清单时会使用这些节点；识别为私有种子后立即停用。", "muted", True))
+        self.trackers = QPlainTextEdit()
+        self.trackers.setAccessibleName("公开加速节点列表")
+        self.trackers.setMaximumHeight(185)
+        body.addWidget(self.trackers)
+        self.trackers_updated = label("", "muted", True)
+        body.addWidget(self.trackers_updated)
+        actions = QHBoxLayout()
+        self.update_trackers = self.edit_button("更新加速节点", self.refresh_trackers)
+        actions.addWidget(self.update_trackers)
+        actions.addWidget(self.edit_button("恢复默认", self.restore_trackers))
+        actions.addStretch()
+        body.addLayout(actions)
+        layout.addWidget(pane)
+
+    def add_torrent_diagnosis(self, layout):
+        pane, body = card()
+        body.addWidget(label("磁力网络体检", "sectionTitle"))
+        body.addWidget(label("约 5 秒快速检测本机出口网卡、公开加速节点和全网寻源状态，不下载任何文件。", "muted", True))
+        self.torrent_diagnose = button("一键网络体检", self.start_torrent_diagnosis, "primary")
+        body.addWidget(self.torrent_diagnose, 0, Qt.AlignmentFlag.AlignLeft)
+        self.torrent_checks = QWidget()
+        grid = QGridLayout(self.torrent_checks)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(2, 1)
+        self.torrent_check_rows = []
+        for index in range(4):
+            row = (label(""), label("", "badge"), label("", "muted", True))
+            for column, field in enumerate(row):
+                grid.addWidget(field, index, column, Qt.AlignmentFlag.AlignTop)
+            self.torrent_check_rows.append(row)
+        body.addWidget(self.torrent_checks)
+        self.torrent_checks.hide()
+        self.torrent_check_summary = label("", "warning", True)
+        body.addWidget(self.torrent_check_summary)
+        self.torrent_check_summary.hide()
+        layout.addWidget(pane)
+
+    def start_torrent_diagnosis(self):
+        if not self.torrent_diagnose.isEnabled():
+            return
+        self.torrent_diagnose.setEnabled(False)
+        self.torrent_diagnose.setText("正在体检…")
+        self.torrent_checks.hide()
+        self.torrent_check_summary.hide()
+        try:
+            future = self.ctrl.command_future("torrent_diagnose_network", prepare=lambda result: result)
+            future.add_done_callback(self.notify_torrent_diagnosis)
+        except Exception:
+            self.torrent_diagnosis_received(None)
+
+    def notify_torrent_diagnosis(self, future):
+        try:
+            self.torrent_diagnosis_result.emit(future)
+        except RuntimeError:
+            return
+
+    def torrent_diagnosis_received(self, future):
+        self.torrent_diagnose.setEnabled(True)
+        self.torrent_diagnose.setText("一键网络体检")
+        badges = {"ok": ("[正常]", "success"), "warn": ("[注意]", "warning"),
+                  "error": ("[受阻]", "danger"), "info": ("[说明]", "neutral")}
+        try:
+            data = future.result() if future is not None else None
+            if not isinstance(data, dict) or len(data.get("items", ())) != len(self.torrent_check_rows):
+                raise ValueError
+            for (title, badge, detail), item in zip(self.torrent_check_rows, data["items"]):
+                caption, tone = badges[item["status"]]
+                title.setText(item["label"])
+                badge.setText(caption)
+                style_property(badge, "tone", tone)
+                detail.setText(item["detail"])
+            self.torrent_check_summary.setText(f"综合建议：{data['summary']}")
+        except Exception:
+            self.torrent_check_summary.setText("暂时无法完成网络体检，请稍后重试。")
+        else:
+            self.torrent_checks.show()
+        self.torrent_check_summary.show()
+
+    def update_seed_controls(self):
+        if not hasattr(self, "torrent_spins"):
+            return
+        enabled = self.editing == TORRENT and self.seed_mode.currentData() == "moderate"
+        for key in ("torrentShareRatio", "torrentSeedMinutes"):
+            self.torrent_spins[key].setEnabled(enabled)
+
+    @staticmethod
+    def tracker_text(values):
+        return "\n".join(values["torrentTrackers"] or PUBLIC_TRACKERS)
+
+    def show_tracker_time(self, stamp):
+        self.trackers_updated.setText("最近更新 · " + datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M")
+                                      if stamp else "最近更新 · 暂无")
+
+    def refresh_trackers(self):
+        if self.tracker_request is not None:
+            return
+        self.trackers_updated.setText("正在获取公开加速节点…")
+        self.update_trackers.setEnabled(False)
+        try:
+            self.tracker_request = self.ctrl.command_future("torrent_refresh_trackers", False, prepare=lambda result: result)
+            self.tracker_request.add_done_callback(self.notify_trackers)
+        except COMMAND_ERRORS as exc:
+            self.trackers_updated.setText(str(exc) or "获取失败，请重试。")
+            self.update_trackers.setEnabled(True)
+
+    def notify_trackers(self, future):
+        try:
+            self.tracker_result.emit(future)
+        except RuntimeError:
+            return
+
+    def trackers_received(self, future):
+        if self.editing != TORRENT or self.tracker_request is not future:
+            return
+        self.tracker_request = None
+        self.update_trackers.setEnabled(True)
+        try:
+            data = future.result()
+        except COMMAND_ERRORS:
+            self.trackers_updated.setText("获取失败，请检查网络或代理后重试。")
+            return
+        self.draft.update(torrentTrackers=data["trackers"], torrentTrackersUpdatedAt=data["updatedAt"])
+        self.trackers.setPlainText(self.tracker_text(self.draft))
+        self.show_tracker_time(data["updatedAt"])
+
+    def restore_trackers(self):
+        self.tracker_request = None
+        self.update_trackers.setEnabled(True)
+        self.draft.update(torrentTrackers=[], torrentTrackersUpdatedAt=None)
+        self.trackers.setPlainText(self.tracker_text(self.draft))
+        self.show_tracker_time(None)
+
+    def save_torrent_settings(self):
+        port = self.torrent_spins["torrentPort"].value()
+        if not valid_torrent_port(port):
+            raise ValueError("端口请输入 0，或 1024 到 65535 之间的数字。")
+        self.draft.update({key: field.value() for key, field in self.torrent_spins.items()})
+        self.draft.update(torrentSeedMode=self.seed_mode.currentData(), torrentUseProxy=self.torrent_proxy.isChecked())
+        lines = [line.strip() for line in self.trackers.toPlainText().splitlines() if line.strip()]
+        if lines != self.tracker_text(self.draft).splitlines():
+            if len(lines) > MAX_TRACKERS or any(not filter_trackers([url]) for url in lines):
+                raise ValueError(f"请填写有效的公开节点地址，最多 {MAX_TRACKERS} 条。")
+            self.draft.update(torrentTrackers=filter_trackers(lines), torrentTrackersUpdatedAt=None)
+        self.save_preferences()
 
     @staticmethod
     def edit_button(text, action):
@@ -273,7 +607,7 @@ class SettingsView(QWidget):
             save.setEnabled(not self.browser_busy or index != NETWORK)
             undo.setVisible(unlocked)
             for control in self.sections[index][0].findChildren(QWidget):
-                if isinstance(control, (QComboBox, QSpinBox, QCheckBox)) or (
+                if isinstance(control, (QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QPlainTextEdit)) or (
                         isinstance(control, QLineEdit) and not isinstance(control.parentWidget(), QSpinBox)) or (
                         isinstance(control, QPushButton) and control.property("requiresEdit")):
                     control.setEnabled(unlocked)
@@ -281,6 +615,8 @@ class SettingsView(QWidget):
                 feedback.setText("正在编辑" if unlocked else "只读 · 已锁定")
         self.proxy_state()
         self.update_cookie_controls()
+        self.update_seed_controls()
+        self.update_trackers.setEnabled(self.editing == TORRENT and self.tracker_request is None)
         self.draft_notice.setVisible(self.editing is not None and self.tabs.currentIndex() != self.editing)
         if self.editing is not None:
             self.draft_notice.setText(f"「{SECTIONS[self.editing]}」有未保存的更改，返回该页签可确认或撤销。")
@@ -308,6 +644,13 @@ class SettingsView(QWidget):
         elif index == NETWORK:
             self.mode.setCurrentIndex(self.mode.findData(values["proxyMode"]))
             self.address.setText(values["proxyAddress"])
+        elif index == TORRENT:
+            self.seed_mode.setCurrentIndex(self.seed_mode.findData(values["torrentSeedMode"]))
+            for key, control in self.torrent_spins.items():
+                control.setValue(values[key])
+            self.torrent_proxy.setChecked(values["torrentUseProxy"])
+            self.trackers.setPlainText(self.tracker_text(values))
+            self.show_tracker_time(values["torrentTrackersUpdatedAt"])
 
     def begin_edit(self, index):
         if self.editing is not None or (index == AUTOMATION and self.auto_state is None):
@@ -327,6 +670,9 @@ class SettingsView(QWidget):
 
     def finish_edit(self, feedback):
         index, self.editing = self.editing, None
+        if index == TORRENT:
+            self.tracker_request = None
+            self.load_values(TORRENT, self.saved_values(TORRENT))
         self.original.clear()
         self.draft.clear()
         self.cookie_action = None
@@ -378,7 +724,9 @@ class SettingsView(QWidget):
                 self.save_network()
             elif index == AUTOMATION:
                 self.save_automation()
-        except (OSError, ValueError) as exc:
+            elif index == TORRENT:
+                self.save_torrent_settings()
+        except COMMAND_ERRORS as exc:
             self.bars[index][0].setText("更改未全部保存。 " + (str(exc) or "请检查当前页签中的设置。"))
             return
         self.finish_edit("更改已保存 · 只读")
@@ -409,6 +757,9 @@ class SettingsView(QWidget):
             self.auto_guard[key] = field
         self.auto_accepting = QCheckBox("接收新订单")
         form.addRow("接单状态", self.auto_accepting)
+        self.allow_magnet_intake = QCheckBox("允许机器人提交待确认磁力")
+        self.allow_magnet_intake.setToolTip("默认关闭。开启后仍需在电脑上确认文件。")
+        form.addRow(self.allow_magnet_intake)
         body.addLayout(form)
         row = QHBoxLayout()
         row.addWidget(button("刷新配置", self.refresh_automation))
@@ -461,6 +812,7 @@ class SettingsView(QWidget):
             for key, control in self.auto_guard.items():
                 control.setValue(guard[key])
             self.auto_accepting.setChecked(guard["accepting"])
+            self.allow_magnet_intake.setChecked(guard.get("allowMagnetIntake", False))
         credentials = state["credentials"]
         password = "管理员口令已设置" if credentials["passwordSet"] else "管理员口令未设置"
         mask = credentials["adminKey"]
@@ -487,10 +839,11 @@ class SettingsView(QWidget):
         guard = self.auto_original["guardrails"]
         values = {key: field.value() for key, field in self.auto_guard.items()}
         values["accepting"] = self.auto_accepting.isChecked()
+        values["allowMagnetIntake"] = self.allow_magnet_intake.isChecked()
         changes = {key: value for key, value in values.items() if value != guard[key]}
         if changes:
             self.auto_original["guardrails"] = self.ctrl.command(
-                "auto_settings_update", changes, self.auto_state["guardrails"]["settingsRevision"])
+                "auto_settings_update", changes, guard["settingsRevision"])
             self.auto_state["guardrails"] = self.auto_original["guardrails"]
         while self.key_draft:
             name, args = self.key_draft[0]

@@ -54,13 +54,18 @@ def run_tool(args):
 def main():
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
-    for flag in ("worker", "resolve-proxy", "headless", "smoke-test", "init-admin"):
+    for flag in ("worker", "torrent-worker", "resolve-proxy", "headless", "smoke-test", "init-admin"):
         mode.add_argument("--" + flag, action="store_true")
+    parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--web-admin", action="store_true")
     parser.add_argument("--local-probe", action="store_true")
     parser.add_argument("--life-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--data-dir")
     args = parser.parse_args()
+    if args.self_test and not args.torrent_worker:
+        parser.error("--self-test requires --torrent-worker")
+    if args.torrent_worker and (args.web_admin or args.local_probe or args.life_fd is not None):
+        parser.error("--torrent-worker cannot be combined with --web-admin, --local-probe or --life-fd")
     if args.web_admin and (args.worker or args.resolve_proxy or args.smoke_test or args.init_admin):
         parser.error("--web-admin is reserved for headless mode")
     if ((args.local_probe or args.life_fd is not None) and not args.worker
@@ -75,6 +80,17 @@ def main():
             return run_gui(data_dir(temporary), smoke=True)
     root = data_dir(args.data_dir)
     os.environ["SHIYING_DATA_DIR"] = str(root)
+    if args.torrent_worker:
+        from shared.engine.runtime_paths import FROZEN
+
+        if FROZEN and os.name == "nt" and not attach_worker_streams():
+            return 2
+        if args.self_test:
+            from desktop.app.torrent_runtime import run_torrent_worker
+            return run_torrent_worker(root, self_test=True)
+
+        from desktop.app.torrent_worker import run_worker_loop
+        return run_worker_loop(root)
     if args.worker or args.resolve_proxy:
         return run_tool(args)
     if args.init_admin:
@@ -261,4 +277,8 @@ def smoke_check(app, window, controller, apply_theme):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    exit_code = main()
+    torrent_runtime = sys.modules.get("desktop.app.torrent_runtime")
+    if torrent_runtime is not None:
+        torrent_runtime.finish_worker_process(exit_code)
+    raise SystemExit(exit_code)
