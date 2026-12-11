@@ -8,6 +8,8 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Log
+import android.webkit.MimeTypeMap
 import cn.shiying.workshop.Diagnostic
 import cn.shiying.workshop.DownloadDestination
 import cn.shiying.workshop.folderSegments
@@ -15,15 +17,35 @@ import cn.shiying.workshop.publicDownloadPath
 import cn.shiying.workshop.WorkshopException
 import cn.shiying.workshop.newId
 import cn.shiying.workshop.isUuid
+import cn.shiying.workshop.text
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
+
+private val privateInputExtension = Regex("[a-zA-Z0-9]{1,12}")
+private val reservedFilenameStem = Regex("(?:CON|PRN|AUX|NUL|(?:COM|LPT)[0-9¹²³]|CONIN[$]|CONOUT[$])",
+    RegexOption.IGNORE_CASE)
+
+internal fun referencedConversionInputs(jobs: List<LocalJob>): Set<File> = jobs.asSequence()
+    .filter { it.kind == "local" && it.state != "completed" }
+    .mapNotNull { it.options.text("input") }
+    .map { File(it).canonicalFile }
+    .toSet()
+
+internal fun isUnreferencedPrivateInput(root: File, file: File, referenced: Set<File>): Boolean =
+    file.parentFile == root && file !in referenced && isUuid(file.nameWithoutExtension) &&
+        (file.extension.isEmpty() && file.name == file.nameWithoutExtension ||
+            privateInputExtension.matches(file.extension)) &&
+        root.canonicalFile == root && file.canonicalFile == file &&
+        Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
 
 class MediaPublisher(private val context: Context, private val repo: TaskRepository) {
     private val resolver = context.contentResolver
-    private val inputs = File(context.noBackupFilesDir, "shiying_inputs")
+    private val inputs = File(context.noBackupFilesDir.canonicalFile, "shiying_inputs")
 
     fun inputName(uri: Uri): String = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME),
         null, null, null)?.use { if (it.moveToFirst()) safeName(it.getString(0).orEmpty()) else null }
@@ -34,11 +56,12 @@ class MediaPublisher(private val context: Context, private val repo: TaskReposit
             null, null, null)?.use {
             if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else 0L
         }
-        val extension = name.substringAfterLast('.', "").takeIf { it.matches(Regex("[a-zA-Z0-9]{1,12}")) }.orEmpty()
+        val extension = name.substringAfterLast('.', "").takeIf(privateInputExtension::matches).orEmpty()
         if (sizeHint != null && sizeHint > context.noBackupFilesDir.usableSpace) {
             throw WorkshopException("手机剩余空间不够，请腾出空间后再选。")
         }
         inputs.mkdirs()
+        if (!inputs.isDirectory || inputs.canonicalFile != inputs) throw IOException("无法使用私有转换目录。")
         val id = newId()
         val file = File(inputs, if (extension.isEmpty()) id else "$id.$extension")
         try {
@@ -67,9 +90,14 @@ class MediaPublisher(private val context: Context, private val repo: TaskReposit
 
     fun discardInput(path: String?) {
         val file = path?.let(::File) ?: return
-        if (file.parentFile == inputs && isUuid(file.name.substringBefore('.')) && file.canonicalFile == file) {
-            file.delete()
-        }
+        runCatching { cleanupInput(file, referencedConversionInputs(repo.jobs.value)) }
+            .onFailure { Log.w("MediaPublisher", "转换任务引用未能核对", it) }
+    }
+
+    private fun cleanupInput(file: File, referenced: Set<File>) {
+        runCatching {
+            if (isUnreferencedPrivateInput(inputs, file, referenced)) Files.deleteIfExists(file.toPath())
+        }.onFailure { Log.w("MediaPublisher", "私有转换副本未清理", it) }
     }
 
     @Synchronized
@@ -94,7 +122,7 @@ class MediaPublisher(private val context: Context, private val repo: TaskReposit
                 mime.startsWith("image/") -> MediaStore.Images.Media.getContentUri(volume) to Environment.DIRECTORY_PICTURES
                 else -> throw IllegalArgumentException("MediaStore 不支持此媒体类型。")
             }
-            val relative = if (destination == null) "$directory/拾影工坊/" else
+            val relative = if (destination == null) "$directory/直存/" else
                 (listOf(publicDownloadPath(destination.path)) + folderSegments(destination.subfolder))
                     .joinToString("/") + "/"
             val stem = safeName(name.substringBeforeLast('.', name), 160).ifBlank { "成品" }
@@ -199,102 +227,167 @@ class MediaPublisher(private val context: Context, private val repo: TaskReposit
         }
     }
 
-    private data class Document(val uri: Uri, val name: String, val mime: String)
+    private fun stagedTreeDocument(siblings: PublishChildren, asset: LocalAsset): PublishDocument? =
+        asset.treeStageName?.takeIf { asset.pending }?.let { siblings.owned(asset.uri, it, directory = false) }
 
-    private fun children(tree: Uri, parent: Uri): List<Document> {
-        val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
-        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(parent))
-        return resolver.query(uri, columns, null, null, null)?.use { rows ->
-            buildList {
-                while (rows.moveToNext()) add(Document(
-                    DocumentsContract.buildDocumentUriUsingTree(tree, rows.getString(0)),
-                    rows.getString(1), rows.getString(2)))
-            }
-        } ?: throw IOException("无法列出文件夹中的文件。")
+    private fun availableTreeName(clean: String, siblings: PublishChildren): String {
+        val ext = clean.lastIndexOf('.')
+        val stem = if (ext > 0) clean.substring(0, ext) else clean
+        val suffix = if (ext > 0) clean.substring(ext) else ""
+        return generateSequence(1) { it + 1 }.map { i ->
+            if (i == 1) clean else "$stem ($i)$suffix"
+        }.first { !siblings.containsName(it) }
     }
 
-    private fun safeFileName(name: String): String {
-        val split = name.lastIndexOf('.')
-        val suffix = if (split > 0) safeName(name.substring(split + 1), 48) else ""
-        val stem = safeName(if (suffix.isEmpty()) name else name.substring(0, split), 130).ifBlank { "下载文件" }
-        return if (suffix.isEmpty()) stem else "$stem.$suffix"
+    private fun verifiedTreeFinal(asset: LocalAsset, siblings: PublishChildren, check: () -> Unit = {}): LocalAsset? {
+        if (asset.pending && asset.treeStageName == null) return null
+        siblings.owned(asset.uri, asset.name, directory = false) ?: return null
+        val recovered = asset.copy(pending = false, treeStageName = null)
+        return recovered.takeIf { verify(it, check) == true }
+    }
+
+    private fun commitTree(tree: PublishTree, parent: Uri, asset: LocalAsset, clean: String,
+        check: () -> Unit = {}): LocalAsset {
+        check()
+        val siblings = tree.children(parent)
+        val staged = stagedTreeDocument(siblings, asset)
+            ?: throw IOException("系统文件夹中的临时文件已变化。")
+        val finalName = if (siblings.containsName(asset.name))
+            availableTreeName(clean, siblings) else asset.name
+        if (finalName != asset.name) repo.recordAsset(asset.copy(name = finalName))
+        val final = DocumentsContract.renameDocument(resolver, staged.uri, finalName)
+            ?: throw IOException("系统文件夹拒绝提交文件名。")
+        check(final == staged.uri || !siblings.containsIdentity(final.toString())) { "系统文件夹返回了已存在的文件。" }
+        val committed = asset.copy(uri = final.toString(), name = actualName(final) ?: finalName, pending = false,
+            treeStageName = null)
+        if (final != staged.uri && verify(committed, check) != true) {
+            throw IntegrityException("发布后的文件回读校验失败。")
+        }
+        return committed
+    }
+
+    private fun deleteTreeStage(tree: PublishTree, parent: Uri, asset: LocalAsset) {
+        val saved = repo.asset(asset.owner)?.takeIf {
+            it.pending && it.uri == asset.uri && it.folderUri == parent.toString() &&
+                it.treeStageName == asset.treeStageName
+        } ?: return
+        // If rename succeeded before a provider error, preserve the output at its new name.
+        val staged = stagedTreeDocument(tree.children(parent), saved) ?: return
+        // Path-based providers can give a replacement file the same document ID.
+        if (!tree.hasStableIdentity(staged.uri)) return
+        if (!DocumentsContract.deleteDocument(resolver, staged.uri)) throw IOException("无法清理未发布的临时文件。")
+        repo.forgetAsset(saved.owner)
     }
 
     private fun publishTree(owner: String, file: File, name: String, mime: String, size: Long, sha: String,
         destination: DownloadDestination, sourceUrl: String?, check: () -> Unit): LocalAsset {
-        val tree = Uri.parse(destination.path)
-        if (!DocumentsContract.isTreeUri(tree) || resolver.persistedUriPermissions.none {
-                it.uri == tree && it.isReadPermission && it.isWritePermission
-            }) throw SecurityException("系统文件夹授权已失效。")
-        var parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-        for (segment in folderSegments(destination.subfolder)) {
-            check()
-            val folder = children(tree, parent).firstOrNull {
-                it.name == segment && it.mime == DocumentsContract.Document.MIME_TYPE_DIR
+        val tree = PublishTree(resolver, Uri.parse(destination.path))
+        val parent = checkNotNull(tree.parent(folderSegments(destination.subfolder), create = true, check = check))
+        val siblings = tree.children(parent)
+        val old = repo.asset(owner)?.takeIf { it.folderUri == parent.toString() }
+        if (old != null && (!old.pending || tree.hasStableIdentity(Uri.parse(old.uri)))) {
+            verifiedTreeFinal(old, siblings, check)?.let { return it.also(repo::recordAsset) }
+            if (old.size == size && old.sha256 == sha &&
+                stagedTreeDocument(siblings, old) != null && verify(old, check) == true) {
+                return commitTree(tree, parent, old, safeFileName(name), check).also(repo::recordAsset)
             }
-            parent = folder?.uri ?: DocumentsContract.createDocument(resolver, parent,
-                DocumentsContract.Document.MIME_TYPE_DIR, segment) ?: throw IOException("无法创建子目录。")
-            if (folder == null && actualName(parent) != segment) throw IOException("子目录与已有文件重名。")
         }
-        val siblings = children(tree, parent)
-        val old = repo.asset(owner)
-        val stagingName = ".shiying-$owner.pending"
-        val priorFinal = old?.let { prior -> siblings.firstOrNull { it.name == prior.name } }
-        val hasStaged = siblings.any { it.name.startsWith(stagingName) }
-        if (old != null && priorFinal != null && !hasStaged) {
-            val recovered = old.copy(uri = priorFinal.uri.toString(), pending = false)
-            if (verify(recovered, check) == true) return recovered.also(repo::recordAsset)
-        }
-        val staged = siblings.firstOrNull { it.name.startsWith(stagingName) }?.uri
-            ?: DocumentsContract.createDocument(resolver, parent, mime, stagingName)
-            ?: throw IOException("系统文件夹拒绝新建文件。")
         val clean = safeFileName(name)
-        val ext = clean.lastIndexOf('.')
-        val stem = if (ext > 0) clean.substring(0, ext) else clean
-        val suffix = if (ext > 0) clean.substring(ext) else ""
-        val existing = children(tree, parent).map { it.name.lowercase(java.util.Locale.ROOT) }.toSet()
-        val finalName = generateSequence(1) { it + 1 }.map { i ->
-            if (i == 1) clean else "$stem ($i)$suffix"
-        }.first { it.lowercase(java.util.Locale.ROOT) !in existing }
-        val asset = LocalAsset(old?.id ?: newId(), owner, staged.toString(), finalName, mime, size, sha,
-            null, true, category = "file", sourceUrl = sourceUrl, displayFolder = destination.display,
-            folderUri = parent.toString())
-        repo.recordAsset(asset)
-        val output = resolver.openOutputStream(staged, "wt") ?: throw IOException("无法打开目标文件输出流。")
-        output.use { sink ->
-            val written = file.inputStream().use { stream ->
-                checksum(stream, check) { buffer, count -> sink.write(buffer, 0, count) }
-            }
-            if (written != (size to sha)) throw IntegrityException("写入时文件大小或 SHA-256 不匹配。")
+        val finalName = availableTreeName(clean, siblings)
+        val staged = run {
+            val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                ?.takeIf(privateInputExtension::matches)?.let { ".$it" }.orEmpty()
+            tree.create(parent, siblings, mime, ".shiying-${newId()}.pending$extension")
         }
-        if (verify(asset, check) != true) throw IntegrityException("文件回读校验失败。")
-        check()
-        val final = DocumentsContract.renameDocument(resolver, staged, finalName)
-            ?: throw IOException("系统文件夹拒绝提交文件名。")
-        return asset.copy(uri = final.toString(), name = actualName(final) ?: finalName, pending = false)
-            .also(repo::recordAsset)
+        val asset = LocalAsset(old?.id ?: newId(), owner, staged.identity, finalName, mime, size, sha,
+            null, true, category = "file", sourceUrl = sourceUrl, displayFolder = destination.display,
+            folderUri = parent.toString(), treeStageName = staged.name)
+        val committed = try {
+            repo.recordAsset(asset)
+            if (stagedTreeDocument(tree.children(parent), asset) == null) throw IOException("系统文件夹中的临时文件已变化。")
+            val output = resolver.openOutputStream(staged.uri, "wt") ?: throw IOException("无法打开目标文件输出流。")
+            output.use { sink ->
+                val written = file.inputStream().use { stream ->
+                    checksum(stream, check) { buffer, count -> sink.write(buffer, 0, count) }
+                }
+                if (written != (size to sha)) throw IntegrityException("写入时文件大小或 SHA-256 不匹配。")
+            }
+            if (verify(asset, check) != true) throw IntegrityException("文件回读校验失败。")
+            commitTree(tree, parent, asset, clean, check)
+        } catch (e: Exception) {
+            runCatching { deleteTreeStage(tree, parent, asset) }.onFailure(e::addSuppressed)
+            throw e
+        }
+        return committed.also(repo::recordAsset)
     }
 
     private class IntegrityException(message: String) : IOException(message)
 
+    private fun recoverTree(job: LocalJob, destination: DownloadDestination, asset: LocalAsset) {
+        if (asset.treeStageName == null) return
+        val tree = PublishTree(resolver, Uri.parse(destination.path))
+        if (!tree.hasStableIdentity(Uri.parse(asset.uri))) return
+        val parent = tree.parent(folderSegments(destination.subfolder), create = false) ?: return
+        if (asset.folderUri != parent.toString()) return
+
+        val siblings = tree.children(parent)
+        val staged = stagedTreeDocument(siblings, asset)
+        val canComplete = job.state in setOf("paused", "queued")
+        if (staged == null) {
+            val final = if (canComplete) verifiedTreeFinal(asset, siblings) else null
+            if (final != null) {
+                repo.recordAsset(final)
+                repo.recoverPublished(job.id)
+            } else if (!siblings.containsIdentity(asset.uri)) {
+                repo.forgetAsset(asset.owner)
+            }
+            return
+        }
+        if (canComplete) {
+            val intact = verify(asset) ?: throw IOException("无法回读系统文件夹中的临时文件。")
+            if (intact) {
+                val committed = try {
+                    commitTree(tree, parent, asset, asset.name)
+                } catch (e: Exception) {
+                    runCatching { deleteTreeStage(tree, parent, asset) }.onFailure(e::addSuppressed)
+                    throw e
+                }
+                repo.recordAsset(committed)
+                repo.recoverPublished(job.id)
+                return
+            }
+        }
+        // There is no verified staged output to commit. The paused task can retry from private work data.
+        deleteTreeStage(tree, parent, asset)
+    }
+
     @Synchronized
     fun recover() {
-        repo.pending().forEach { asset ->
-            val uri = Uri.parse(asset.uri)
-            val pending = runCatching { pendingStatus(uri) }.getOrNull()
-            if (pending == 0 && runCatching { verify(asset) }.getOrNull() == true) {
-                repo.recordAsset(asset.copy(name = actualName(uri) ?: asset.name, pending = false))
-                repo.recoverPublished(asset.owner)
-            }
+        repo.pending().filter { it.folderUri == null }.forEach { asset ->
+            runCatching {
+                val uri = Uri.parse(asset.uri)
+                if (pendingStatus(uri) == 0 && verify(asset) == true) {
+                    repo.recordAsset(asset.copy(name = actualName(uri) ?: asset.name, pending = false))
+                    repo.recoverPublished(asset.owner)
+                }
+            }.onFailure { Log.w("MediaPublisher", "MediaStore 发布恢复未完成", it) }
         }
-        repo.jobs.value.filter { it.state == "paused" }.forEach { job ->
-            val owner = job.options.optString("owner").ifBlank { job.id }
-            val asset = repo.asset(owner)
-            if (asset != null && !asset.pending && runCatching { verify(asset) }.getOrNull() == true) {
-                repo.recoverPublished(job.id)
-            }
+        repo.jobs.value.filter { it.state != "completed" }.forEach { job ->
+            runCatching {
+                val owner = job.options.text("owner") ?: job.id
+                val asset = repo.asset(owner)
+                if (asset?.pending == false) {
+                    if (job.state == "paused" && verify(asset) == true) repo.recoverPublished(job.id)
+                } else if (asset != null) {
+                    val destination = job.options.optJSONObject("fileDestination")?.let(DownloadDestination::fromJson)
+                    if (destination?.path?.startsWith("content://") == true) {
+                        recoverTree(job, destination, asset)
+                    }
+                }
+            }.onFailure { Log.w("MediaPublisher", "任务发布恢复未完成", it) }
         }
+        val referenced = referencedConversionInputs(repo.jobs.value)
+        if (inputs.canonicalFile == inputs) inputs.listFiles()?.forEach { cleanupInput(it, referenced) }
     }
 
     @Suppress("DEPRECATION")
@@ -323,6 +416,17 @@ class MediaPublisher(private val context: Context, private val repo: TaskReposit
         }
 
     companion object {
+        internal fun safeFileName(name: String): String {
+            val split = name.lastIndexOf('.')
+            val suffix = if (split > 0) safeName(name.substring(split + 1), 48) else ""
+            val rawStem = if (suffix.isEmpty()) name else name.substring(0, split)
+            val cleanStem = safeName(rawStem, 130).ifBlank { "下载文件" }
+            val stem = if (reservedFilenameStem.matches(cleanStem.substringBefore('.').trimEnd())) {
+                "file-" + safeName(rawStem, 125)
+            } else cleanStem
+            return if (suffix.isEmpty()) stem else "$stem.$suffix"
+        }
+
         fun safeName(name: String, bytes: Int = 180): String {
             val result = StringBuilder()
             var used = 0
@@ -342,20 +446,8 @@ class MediaPublisher(private val context: Context, private val repo: TaskReposit
             return result.toString().replace(Regex("\\s+"), " ").trim('.', ' ', '_')
         }
         fun checksum(input: InputStream, check: () -> Unit = {},
-            copy: (ByteArray, Int) -> Unit = { _, _ -> }): Pair<Long, String> {
-            val digest = MessageDigest.getInstance("SHA-256")
-            var size = 0L
-            val buffer = ByteArray(256 * 1024)
-            while (true) {
-                check()
-                val length = input.read(buffer)
-                if (length < 0) break
-                digest.update(buffer, 0, length)
-                copy(buffer, length)
-                size += length
-            }
-            return size to digest.digest().joinToString("") { "%02x".format(it) }
-        }
+            copy: (ByteArray, Int) -> Unit = { _, _ -> }): Pair<Long, String> =
+            publishChecksum(input, check, copy = copy)
 
         fun mime(extension: String, audioOnly: Boolean = false): String = when (extension.lowercase()) {
             "mp4", "m4v" -> if (audioOnly) "audio/mp4" else "video/mp4"

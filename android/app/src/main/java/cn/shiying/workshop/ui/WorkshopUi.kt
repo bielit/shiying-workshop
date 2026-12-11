@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import cn.shiying.workshop.Diagnostic
 import cn.shiying.workshop.DirectoryTarget
@@ -65,7 +66,7 @@ fun WorkshopUi(model: WorkshopViewModel, paste: () -> Unit, pickMedia: () -> Uni
                 val barColors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
                 if (model.page == Page.Preview) TopAppBar(title = { Text(model.page.label) }, colors = barColors,
                     navigationIcon = { TextButton(onClick = { model.page = Page.Home }) { Text("返回") } })
-                else TopAppBar(title = { Text(if (model.page == Page.Home) "拾影工坊" else model.page.label) }, colors = barColors)
+                else TopAppBar(title = { Text(if (model.page == Page.Home) stringResource(R.string.app_name) else model.page.label) }, colors = barColors)
             },
             snackbarHost = { if (model.activeTorrentSheetId == null) SnackbarHost(snackbars) },
             bottomBar = {

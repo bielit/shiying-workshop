@@ -146,9 +146,13 @@ $apk = Join-Path $project "app\build\outputs\apk\$name\app-$name.apk"
 if (!(Test-Path -LiteralPath $apk -PathType Leaf)) { throw "没有生成可安装的 APK：$apk" }
 $badging = & (Join-Path $env:ANDROID_HOME 'build-tools\36.1.0\aapt.exe') dump badging $apk
 if ($LASTEXITCODE -ne 0) { throw '无法读取构建产物的 APK 信息。' }
-$package = [regex]::Match(($badging -join "`n"), "(?m)^package: name='[^']+' versionCode='([0-9]+)' versionName='([^']*)'")
-if (!$package.Success -or $package.Groups[1].Value -ne [string]$product.versionCode -or
-    $package.Groups[2].Value -cne $product.version) {
+$expectedPackage = if ($Variant -eq 'Debug') { 'cn.zhicun.app.debug' } else { 'cn.zhicun.app' }
+$package = [regex]::Match(($badging -join "`n"), "(?m)^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']*)'")
+if (!$package.Success -or $package.Groups[1].Value -cne $expectedPackage) {
+    throw "构建产物的 APK 包名应为 $expectedPackage。"
+}
+if ($package.Groups[2].Value -ne [string]$product.versionCode -or
+    $package.Groups[3].Value -cne $product.version) {
     throw '构建产物的 APK 版本与 version.json 不一致。'
 }
 if ($Variant -eq 'Release') {

@@ -27,7 +27,7 @@ data class PairOffer(val address: PairAddress, val code: String) {
     companion object {
         fun qr(text: String): PairOffer {
             val uri = runCatching { URI(text.trim()) }.getOrNull()
-            val invalid = "这个二维码不是拾影工坊的配对码，请重新扫描。"
+            val invalid = "这个二维码不是直存的配对码，请重新扫描。"
             if (uri == null || uri.scheme != "shiying" || uri.rawAuthority != "pair" ||
                 !uri.rawPath.isNullOrEmpty() || uri.rawFragment != null) throw WorkshopException(invalid, "PARAMETER")
             val entries = uri.rawQuery.orEmpty().split('&').map { it.split('=', limit = 2) }

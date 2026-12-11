@@ -111,7 +111,7 @@ async function request(path, method = "GET", data, contentType) {
 
 function start(session) {
   csrf = session.csrfToken;
-  $("version").textContent = "拾影工坊 · 引擎 " + session.version;
+  $("version").textContent = "直存 · 引擎 " + session.version;
   $("gate").hidden = true;
   $("console").hidden = false;
   $("logout").hidden = false;
@@ -224,7 +224,7 @@ function renderOverview(view) {
   $("quota").max = view.tempLimitBytes;
   $("quota").value = view.tempBytes;
   for (const key of ["accepted", "completed", "reused", "rejected"]) $(key).textContent = view.today[key];
-  $("version").textContent = "拾影工坊 · 引擎 " + view.appVersion;
+  $("version").textContent = "直存 · 引擎 " + view.appVersion;
 }
 
 function renderQueue(jobs) {
@@ -423,7 +423,7 @@ function renderTools(view) {
   const state = view.mediaTools;
   const detail = state.installing ? " · " + state.message
     + (state.percent == null ? "" : " " + state.percent + "%") : "";
-  $("media-tools").textContent = "拾影工坊 v" + view.version + " · 音视频扩展包" + " · " + state.sourceLabel + detail;
+  $("media-tools").textContent = "直存 v" + view.version + " · 音视频扩展包" + " · " + state.sourceLabel + detail;
 }
 
 function applySettings(view) {
@@ -577,14 +577,13 @@ $("proxy").onsubmit = (event) => {
   const form = event.currentTarget.elements;
   mutate(async () => {
     const mode = form.mode.value;
-    let address = form.address.value.trim();
+    const address = form.address.value.trim();
+    const settings = {mode, address};
     if (mode === "manual" && (form.user.value || form.password.value)) {
-      const url = new URL(address);
-      url.username = form.user.value;
-      url.password = form.password.value;
-      address = url.href;
+      settings.username = form.user.value;
+      settings.password = form.password.value;
     }
-    await request("/proxy", "PUT", {mode, address});
+    await request("/proxy", "PUT", settings);
     form.user.value = form.password.value = "";
     await loadSettings();
     notice("代理已保存。");

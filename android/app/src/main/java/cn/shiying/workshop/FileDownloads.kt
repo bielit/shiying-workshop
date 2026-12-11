@@ -5,7 +5,7 @@ import org.json.JSONObject
 import java.net.URI
 import java.util.Locale
 
-const val DEFAULT_FILE_FOLDER = "Download/拾影工坊"
+const val DEFAULT_FILE_FOLDER = "Download/直存"
 const val DOWNLOAD_VIEW_ACTION = "android.intent.action.VIEW"
 
 data class FilePreview(val url: String, val filename: String, val size: Long?, val parallel: Boolean)

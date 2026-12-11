@@ -227,7 +227,7 @@
       "number": "E138",
       "message": "工具和数据版本不一致。",
       "retryable": false,
-      "action": "请更新拾影工坊"
+      "action": "请更新直存"
     },
     "PAUSED": {
       "number": "E139",

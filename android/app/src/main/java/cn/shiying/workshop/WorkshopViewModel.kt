@@ -519,6 +519,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         inspectingMedia = true
         scope.launch {
             try {
+                app.ready.await()
                 for (uri in uris.distinct()) {
                     val row = withContext(Dispatchers.IO) { inspectInput(uri, knownName) }
                     convertInputs = convertInputs + row
@@ -649,7 +650,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             app.submit(requests)
         } else {
             val details = JSONObject().apply { advanced.forEach { (key, value) -> put(key, value) } }
-            app.enqueueLocal(media, preset.id, details)
+            app.enqueueOnPhone(media, preset.id, details)
         }
     }) {
         queueSection = QueueSection.Downloads

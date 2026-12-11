@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import cn.shiying.workshop.BuildConfig
 import cn.shiying.workshop.MainActivity
 import cn.shiying.workshop.R
 import cn.shiying.workshop.WorkshopApp
@@ -92,8 +93,8 @@ class TorrentService : Service() {
         val down = speed(stats.values.sumOf { it.downloadRate.toLong() })
         val up = speed(stats.values.sumOf { it.uploadRate.toLong() })
         return NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_workshop)
-            .setContentTitle("磁力任务 · $count 项")
+            .setSmallIcon(R.drawable.ic_zhicun_status)
+            .setContentTitle("${getString(R.string.app_name)} · 磁力任务 $count 项")
             .setContentText("下载 $down · 做种 $up")
             .setContentIntent(open)
             .addAction(android.R.drawable.ic_media_pause, "暂停磁力任务", pause)
@@ -106,10 +107,10 @@ class TorrentService : Service() {
     private fun speed(bytes: Long): String = String.format(Locale.CHINA, "%.1f 千字节/秒", bytes / 1000.0)
 
     companion object {
-        internal const val SHOW_QUEUE = "cn.shiying.workshop.SHOW_TORRENT_QUEUE"
+        internal const val SHOW_QUEUE = BuildConfig.APPLICATION_ID + ".SHOW_TORRENT_QUEUE"
         private const val CHANNEL = "workshop_torrents"
         private const val NOTIFICATION = 4802
-        private const val PAUSE = "cn.shiying.workshop.PAUSE_TORRENTS"
+        private const val PAUSE = BuildConfig.APPLICATION_ID + ".PAUSE_TORRENTS"
 
         internal fun launch(context: Context) =
             ContextCompat.startForegroundService(context, Intent(context, TorrentService::class.java))

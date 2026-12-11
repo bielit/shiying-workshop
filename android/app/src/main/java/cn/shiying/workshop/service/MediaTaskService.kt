@@ -149,13 +149,14 @@ class MediaTaskService : Service() {
                     else process(active) { currentStage = it }
                 active.check()
                 currentStage = "publish"
-                report(active, JSONObject().put("stage", "publish").put("percent", 99), checkpoint = true)
+                report(active, JSONObject().put("stage", "publish").put("percent", 99).put("mime", media.mime),
+                    checkpoint = true)
                 val destination = job.options.optJSONObject("fileDestination")?.let(DownloadDestination::fromJson)
                 app.publisher.publish(owner, media.file, media.name, media.mime, media.size, media.sha,
                     media.duration, app.repo.settings.value["destination"] == "downloads", active::check,
                     destination, if (job.kind == "file") app.secrets.get("url-" + job.id) else null)
                 outcome = "completed"
-                // Temporary outputs are removable only after the MediaStore commit.
+                // The verified output is now available at its public destination.
                 media.file.delete()
             }
         } catch (e: CancellationException) {
@@ -179,6 +180,9 @@ class MediaTaskService : Service() {
                     else -> message
                 }
                 app.repo.finish(job, state, reason, code, diagnostic)
+                if (state == "completed" && job.kind == "local") {
+                    app.publisher.discardInput(job.options.text("input"))
+                }
             }
         }
     }
@@ -191,6 +195,9 @@ class MediaTaskService : Service() {
         val root = app.workDir.canonicalFile
         val local = job.kind == "local"
         val direct = job.kind == "file"
+        if (local && job.options.text("input")?.let { File(it).isFile } != true) {
+            throw WorkshopException("转换用的临时副本已清理，请重新选择原文件。")
+        }
         val request = if (local) JSONObject().put("operation", "convert_local")
         else app.networkPayload(if (direct) "download_file" else "download_and_convert",
             app.secrets.get("url-" + job.id) ?: throw WorkshopException("原链接找不到了，请重新解析。"))

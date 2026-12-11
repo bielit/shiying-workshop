@@ -14,6 +14,7 @@ import org.json.JSONObject
 class TorrentRepository(private val helper: TaskDb, private val settings: TaskRepository) {
     private val db get() = helper.writableDatabase
     private val mutableTasks = MutableStateFlow<List<TorrentTask>>(emptyList())
+    private val tasksById = mutableMapOf<String, TorrentTask>()
     private val mutableCollections = MutableStateFlow<List<TorrentCollection>>(emptyList())
     val tasks = mutableTasks.asStateFlow()
     val collections = mutableCollections.asStateFlow()
@@ -60,7 +61,8 @@ class TorrentRepository(private val helper: TaskDb, private val settings: TaskRe
         ))
     }
 
-    fun find(id: String) = tasks.value.firstOrNull { it.id == id }
+    @Synchronized
+    fun find(id: String) = tasksById[id]
 
     // The coordinator serializes mutations. Checking inside the write transaction also protects direct callers.
     @Synchronized
@@ -95,34 +97,36 @@ class TorrentRepository(private val helper: TaskDb, private val settings: TaskRe
     }
 
     @Synchronized
-    fun saveProgress(progress: List<TorrentTask>) {
+    fun saveProgress(progress: List<TorrentTask>, force: Boolean = false) {
         if (progress.isEmpty()) return
+        val changed = progress.mapNotNull { sample ->
+            tasksById[sample.id]?.mergeProgress(sample, force)
+        }.associateBy { it.id }
+        if (changed.isEmpty()) return
         transaction {
-            for (task in progress) update("torrent_tasks", ContentValues().apply {
+            for (task in changed.values) check(update("torrent_tasks", ContentValues().apply {
                 put("downloaded_bytes", task.downloadedBytes)
                 put("uploaded_bytes", task.uploadedBytes)
                 put("seeding_seconds", task.seedingSeconds)
                 put("updated_at", task.updatedAt)
-            }, "id=?", arrayOf(task.id))
+            }, "id=?", arrayOf(task.id)) == 1)
         }
-        refreshTasks()
+        tasksById.putAll(changed)
+        mutableTasks.value = mutableTasks.value.map { changed[it.id] ?: it }
     }
 
     @Synchronized
     fun select(task: TorrentTask, indices: Set<Int>) {
         transaction {
             val existing = listFiles(task.id)
-            require(indices.isNotEmpty() && indices.all { idx -> existing.any { it.fileIndex == idx && !it.isPad } }) {
-                "请从清单中选择要下载的文件。"
-            }
+            val selectedBytes = selectedTorrentBytes(existing, indices)
             for (file in existing) {
                 val selected = file.fileIndex in indices
                 if (selected == file.selected) continue
                 val values = ContentValues().apply { put("selected", selected) }
                 update("torrent_files", values, "task_id=? AND file_index=?", arrayOf(task.id, file.fileIndex.toString()))
             }
-            check(update("torrent_tasks", task.copy(selectedBytes =
-                existing.filter { it.fileIndex in indices }.sumOf { it.sizeBytes }).values(), "id=?", arrayOf(task.id)) == 1)
+            check(update("torrent_tasks", task.copy(selectedBytes = selectedBytes).values(), "id=?", arrayOf(task.id)) == 1)
         }
         refreshTasks()
     }
@@ -202,8 +206,11 @@ class TorrentRepository(private val helper: TaskDb, private val settings: TaskRe
     }
 
     private fun refreshTasks() {
-        mutableTasks.value = db.query("torrent_tasks", null, null, null, null, null,
+        val snapshot = db.query("torrent_tasks", null, null, null, null, null,
             "created_at DESC, rowid DESC").use { c -> buildList { while (c.moveToNext()) add(c.task()) } }
+        tasksById.clear()
+        snapshot.associateByTo(tasksById) { it.id }
+        mutableTasks.value = snapshot
     }
 
     private fun refreshCollections() {
@@ -275,6 +282,13 @@ class TorrentRepository(private val helper: TaskDb, private val settings: TaskRe
             errorMessage = optional("error_message"), createdAt = long("created_at"), updatedAt = long("updated_at"),
         )
     }
+}
+
+internal fun selectedTorrentBytes(files: List<TorrentFileEntry>, indices: Set<Int>): Long {
+    val sizes = HashMap<Int, Long>(files.size)
+    for (file in files) if (!file.isPad) sizes[file.fileIndex] = file.sizeBytes
+    require(indices.isNotEmpty() && sizes.keys.containsAll(indices)) { "请从清单中选择要下载的文件。" }
+    return indices.sumOf { sizes.getValue(it) }
 }
 
 private fun JSONArray.strings(): List<String> = List(length()) { optString(it) }

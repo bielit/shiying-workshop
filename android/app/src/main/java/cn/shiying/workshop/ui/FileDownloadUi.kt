@@ -327,7 +327,7 @@ fun FileDownloadSettings(
                         value = newPathDir,
                         onValueChange = { newPathDir = it },
                         label = { Text("下载子目录") },
-                        placeholder = { Text("例如 拾影工坊/游戏资料") },
+                        placeholder = { Text("例如 直存/游戏资料") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )

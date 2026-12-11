@@ -66,8 +66,8 @@ try {
     }
     if (!$aapt) { throw "在 Android SDK 中找不到 aapt.exe：$buildTools" }
     $badging = (Run-Native $aapt @('dump','badging',$file.FullName) '读取 APK 包名') -join [Environment]::NewLine
-    $package = [regex]::Match($badging, "(?m)^package: name='(cn\.shiying\.workshop(?:\.debug)?)'").Groups[1].Value
-    if (!$package) { throw '这不是拾影工坊的 APK。' }
+    $package = [regex]::Match($badging, "(?m)^package: name='(cn\.zhicun\.app(?:\.debug)?)'").Groups[1].Value
+    if (!$package) { throw '这不是直存的 APK。' }
     $device = @('-s',$Serial)
     $install = @(Run-Native $adb ($device + @('install','-r',$file.FullName)) '安装 APK')
     if (!($install | Where-Object { $_ -match '^\s*Success\s*$' })) { throw 'ADB 没有确认安装成功。' }

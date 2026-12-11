@@ -148,7 +148,7 @@ def run_gui(root, smoke=False):
     from desktop.app.ui.window import Window
 
     app = QApplication([sys.argv[0]])
-    app.setApplicationName("拾影工坊")
+    app.setApplicationName("直存")
     app.setApplicationVersion(read_product_version()["version"])
     app.setWindowIcon(QIcon(str(bundled("desktop/app/ui/app_icon.ico"))))
     app.setStyle("Fusion")
@@ -182,9 +182,9 @@ def run_gui(root, smoke=False):
             controller.start_polling()
         result = app.exec()
     except Exception as exc:
-        logging.exception("拾影工坊启动失败")
+        logging.exception("直存启动失败")
         if not smoke:
-            message(None, "无法打开拾影工坊", str(exc))
+            message(None, "无法打开直存", str(exc))
     finally:
         try:
             if controller:

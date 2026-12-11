@@ -58,16 +58,16 @@ class ReleaseInterfaces(unittest.TestCase):
         content = script.read_text(encoding="utf-8-sig")
         launcher = SOURCE_ROOT / "desktop/scripts/启动无界面引擎.cmd"
         self.assertEqual(launcher.read_bytes().decode("utf-8").splitlines(), [
-            "@echo off", "chcp 65001 >nul", 'start "" "%~dp0拾影工坊.exe" --headless'])
+            "@echo off", "chcp 65001 >nul", 'start "" "%~dp0直存.exe" --headless'])
         literal = re.search(r"(?m)^    \$allowed = @\(([^\r\n]*)\)$", content)
         self.assertIsNotNone(literal)
         self.assertEqual(set(literal[1].replace("$Launcher", f"'{launcher.name}'").replace(
-            '"$Name.exe"', "'拾影工坊.exe'").replace("'", "").split(", ")),
-            {"拾影工坊.exe", "_internal", launcher.name, "使用指南.txt", "LICENSE"})
+            '"$Name.exe"', "'直存.exe'").replace("'", "").split(", ")),
+            {"直存.exe", "_internal", launcher.name, "使用指南.txt", "LICENSE"})
         if os.name == "nt":
             with tempfile.TemporaryDirectory() as directory:
                 env = os.environ | {"SHIYING_RELEASE_SCRIPT": str(script), "SHIYING_RELEASE_FIXTURE": directory,
-                                    "SHIYING_RELEASE_NAME": "拾影工坊", "SHIYING_RELEASE_LAUNCHER": launcher.name,
+                                    "SHIYING_RELEASE_NAME": "直存", "SHIYING_RELEASE_LAUNCHER": launcher.name,
                                     "SHIYING_RELEASE_GUIDE": "使用指南.txt"}
                 command = r"""
 $ErrorActionPreference = 'Stop'
@@ -102,19 +102,19 @@ foreach ($entry in @((Join-Path $root 'unexpected.txt'), (Join-Path $inner 'data
         self.assertTrue(script.read_bytes().startswith(b"\xef\xbb\xbf"))
         content = script.read_text(encoding="utf-8-sig")
         self.assertIn("[ValidateSet('both', 'lite', 'full')] [string]$Flavor = 'both'", content)
-        self.assertIn("ShiyingWorkshop-v$Version-$edition.zip", content)
+        self.assertIn("Zhicun-v$Version-$edition.zip", content)
         self.assertIn("compresslevel=9", content)
         self.assertEqual(content.count("'-m', 'PyInstaller', '--distpath'"), 1)
         for module in ("PIL", "Pillow", "setuptools", "pkg_resources"):
             self.assertIn(f"'{module}'", content)
         product = read_product_version()
         version = product["version"]
-        top = f"拾影工坊-v{version}"
+        top = f"直存-v{version}"
         tools = {"ffmpeg.exe", "ffprobe.exe"}
-        common = {"拾影工坊.exe", "_internal", "启动无界面引擎.cmd", "使用指南.txt", "LICENSE"}
+        common = {"直存.exe", "_internal", "启动无界面引擎.cmd", "使用指南.txt", "LICENSE"}
         archives = SOURCE_ROOT / "desktop/.local/dist"
         for flavor in ("lite", "full"):
-            archive = archives / f"ShiyingWorkshop-v{version}-{flavor}.zip"
+            archive = archives / f"Zhicun-v{version}-{flavor}.zip"
             if not archive.is_file():
                 continue  # The source suite also runs before packaging.
             with self.subTest(flavor=flavor), ZipFile(archive) as zipped:
@@ -125,11 +125,14 @@ foreach ($entry in @((Join-Path $root 'unexpected.txt'), (Join-Path $inner 'data
                 self.assertEqual(found, {PurePosixPath(top, "_internal", "bin", name)
                                          for name in tools} if flavor == "full" else set())
                 self.assertEqual(json.loads(zipped.read(f"{top}/_internal/version.json")), product)
-                self.assertEqual(zipped.getinfo(f"{top}/拾影工坊.exe").compress_type, ZIP_DEFLATED)
+                for asset in ("ui/app_icon.ico", "ui/app_icon.png", "ui/tray_light.png", "ui/tray_dark.png",
+                              "web_admin/logo.png", "web_admin/favicon.png"):
+                    self.assertIn(PurePosixPath(top, "_internal", "desktop/app", asset), paths)
+                self.assertEqual(zipped.getinfo(f"{top}/直存.exe").compress_type, ZIP_DEFLATED)
 
     def test_web_admin_bundle_size(self):
         folder = SOURCE_ROOT / "desktop/app/web_admin"
-        names = {"index.html", "admin.css", "admin.js"}
+        names = {"index.html", "admin.css", "admin.js", "logo.png", "favicon.png"}
         self.assertEqual({path.name for path in folder.iterdir() if path.is_file()}, names)
         self.assertLessEqual(sum((folder / name).stat().st_size for name in names), 100 * 1024)
 

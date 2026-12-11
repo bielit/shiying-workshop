@@ -1,4 +1,5 @@
 """Manage the portable Windows media extension on behalf of the engine."""
+import errno
 import hashlib
 import os
 import re
@@ -17,7 +18,7 @@ from shared.engine.errors import MediaError
 from shared.engine.probe import NO_WINDOW
 from shared.engine.transport import Transport
 
-from .config import find_media_tools
+from .config import find_media_tools, tool_names
 from .platform_runtime import check_media_tree, checked_media_path, system_route
 from .repository import Conflict
 
@@ -214,19 +215,34 @@ class MediaTools:
                 self.control.check()
                 self._progress("commit", "正在启用扩展包……", 100)
                 target = parent / "ffmpeg"
-                previous = stage / "previous"
                 checked_media_path(self.root, "extensions", stage.name, "candidate", "bin")
                 if os.path.lexists(target):
-                    existing = check_media_tree(self.root, "extensions", "ffmpeg")
-                    retry_fs(lambda: existing.rename(previous))
-                try:
-                    retry_fs(lambda: candidate.rename(target))
-                except OSError:
-                    if previous.exists():
+                    existing = checked_media_path(self.root, "extensions", "ffmpeg")
+                    (existing / "bin").mkdir(exist_ok=True)
+                    target_bin = checked_media_path(self.root, "extensions", "ffmpeg", "bin")
+                    previous = stage / "previous"
+                    previous.mkdir()
+                    backups = [checked_media_path(self.root, "extensions", "ffmpeg", "bin", name, file=True)
+                               for name in EXECUTABLES if os.path.lexists(target_bin / name)]
+                    replaced, installed = [], []
+                    try:
+                        for path in backups:
+                            retry_fs(lambda: path.rename(previous / path.name))
+                            replaced.append(path)
+                        for name in EXECUTABLES:
+                            path = target_bin / name
+                            retry_fs(lambda: (bin_dir / path.name).rename(path))
+                            installed.append(path)
+                    except OSError:
                         keep_stage = True
-                        retry_fs(lambda: previous.rename(target))
+                        for path in installed:
+                            retry_fs(lambda: path.rename(bin_dir / path.name))
+                        for path in replaced:
+                            retry_fs(lambda: (previous / path.name).rename(path))
                         keep_stage = False
-                    raise
+                        raise
+                else:
+                    retry_fs(lambda: candidate.rename(target))
             outcome, message, percent = "installed", "音视频扩展包已安装。", 100
         except Exception as exc:
             if self.control.event.is_set():
@@ -253,7 +269,15 @@ class MediaTools:
         with self.lock:
             if not self.status(busy=busy)["canUninstall"]:
                 raise Conflict("扩展包未就绪或正在使用。")
-            path = check_media_tree(self.root, "extensions", "ffmpeg")
-            retry_fs(lambda: shutil.rmtree(path))
+            paths = [checked_media_path(self.root, "extensions", "ffmpeg", "bin", name, file=True)
+                     for name in tool_names()]
+            for path in paths:
+                retry_fs(path.unlink)
+            for directory in (paths[0].parent, paths[0].parent.parent):
+                try:
+                    directory.rmdir()
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST) and getattr(exc, "winerror", None) != 145:
+                        raise
             self.error = None
             self._progress("uninstalled", "音视频扩展包已卸载。")

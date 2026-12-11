@@ -72,6 +72,6 @@ class Pairing:
         with self.repo.write() as db:
             db.execute("UPDATE devices SET revoked=? WHERE id=? AND revoked IS NULL", (utc(), device))
 
-    def devices(self):
+    def devices(self, *, now=None):
         return self.repo.rows("SELECT id,name,expires FROM devices WHERE revoked IS NULL AND expires>? ORDER BY name",
-                              (utc(),))
+                              (utc() if now is None else now,))

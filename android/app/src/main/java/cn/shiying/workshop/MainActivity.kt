@@ -33,6 +33,7 @@ import androidx.core.view.WindowCompat
 import cn.shiying.workshop.data.LocalAsset
 import cn.shiying.workshop.lan.PairOffer
 import cn.shiying.workshop.service.MediaTaskService
+import cn.shiying.workshop.service.TaskNotifications
 import cn.shiying.workshop.torrent.TorrentService
 import cn.shiying.workshop.ui.ChineseScannerActivity
 import cn.shiying.workshop.ui.WorkshopTheme
@@ -218,7 +219,7 @@ class MainActivity : ComponentActivity() {
             model.receiveView(it)
             return
         }
-        if (intent.action == "cn.shiying.workshop.SHOW_QUEUE") model.page = Page.Queue
+        if (intent.action == TaskNotifications.SHOW_QUEUE) model.page = Page.Queue
         if (intent.action != Intent.ACTION_SEND || intent.type != "text/plain") return
         val direct = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         val text = direct?.takeIf { it.isNotBlank() } ?: clipText(intent.clipData)

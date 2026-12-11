@@ -15,7 +15,8 @@ if __package__ in ("",None):
 
 from .contracts import VERSION
 from .covers import cache_cover
-from .download import CONTENT_RANGE, Control, Downloader, direct_track, media_file, probe_file, request_headers, sample
+from .download import (CONTENT_RANGE, Control, Downloader, direct_track, file_signature, media_file,
+                       probe_file, request_headers, sample)
 from .errors import MediaError, describe, diagnostic_host
 from .extract import duration_ms, extract
 from .ipc import Channel, RULES, validate
@@ -164,6 +165,12 @@ def admit_plain_file(info, data):
 def perform(p, job, attempt, chan, control):
     def emit(t,data):
         chan.emit(t,job,attempt,data)
+
+    def complete(result):
+        control.check()
+        if "sha256" in result and not limits:
+            result = result | {"fileSignature": file_signature(Path(result["path"]).stat())}
+        emit("done", {"state": "completed", "result": result})
     stage = "ipc"
     net = None
     try:
@@ -240,7 +247,13 @@ def perform(p, job, attempt, chan, control):
             audio = None
             source_ext = None
             if op=="download_and_convert":
-                dl = Downloader(net,root,control,lambda d:emit("progress",d),lambda d:emit("checkpoint",d),
+                track_index = 0
+                def download_event(kind, data):
+                    emit(kind, data | {"trackIndex": track_index} if limits else data)
+
+                dl = Downloader(net,root,control,
+                                lambda d:download_event("progress", d),
+                                lambda d:download_event("checkpoint", d),
                                 **backend_budget)
                 for refresh in range(2):
                     stage = "extract"
@@ -270,7 +283,10 @@ def perform(p, job, attempt, chan, control):
                     stage = "download"
                     emit("progress", {"stage": stage})
                     try:
-                        files = [dl.track(tracks[mid][i], mid+"/"+i, p.get("threads", 8), p.get("retries", 5)) for i in ids]
+                        files = []
+                        for track_index, track_id in enumerate(ids):
+                            files.append(dl.track(tracks[mid][track_id], mid+"/"+track_id,
+                                                  p.get("threads", 8), p.get("retries", 5)))
                         break
                     except Exception as exc:
                         if refresh or describe(exc,stage)["code"]!="FORBIDDEN":
@@ -279,8 +295,7 @@ def perform(p, job, attempt, chan, control):
                 track = tracks[mid][ids[0]]
                 if native:
                     extension = native_media_extension(source, track)
-                    control.check()
-                    emit("done", {"state": "completed", "result": files[0] | {"originalExtension": extension}})
+                    complete(files[0] | {"originalExtension": extension})
                     return
                 audio = files[1]["path"] if len(files)>1 else None
                 source_ext = track.get("ext")
@@ -308,8 +323,7 @@ def perform(p, job, attempt, chan, control):
                 plan = build(p.get("presetId","mp4_hd"),source,info,root,p.get("advanced"), source_ext=source_ext, **args)
                 emit("checkpoint",{"stage":stage,"strategy":plan["strategy"],"reason":plan["reason"]})
                 result = execute(plan,ffprobe,control,lambda d:emit("progress",d))
-        control.check()
-        emit("done",{"state":"completed","result":result})
+        complete(result)
     except Exception as exc:
         if control.event.is_set():
             emit("done",{"state":"cancelled" if control.reason=="CANCELLED" else "paused"})

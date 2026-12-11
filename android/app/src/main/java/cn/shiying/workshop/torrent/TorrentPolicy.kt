@@ -434,6 +434,9 @@ fun TorrentPreferences.validated(): TorrentPreferences {
 fun wifiPaused(prefs: TorrentPreferences, network: TorrentNetwork): Boolean =
     prefs.wifiOnly && network != TorrentNetwork.WIFI
 
+internal fun TorrentNetworkPolicy.trackersForTask(originals: List<String>, isPrivate: Boolean): List<String> =
+    (originals + if (isPrivate) emptyList() else extraTrackers).distinct()
+
 fun shareStopState(policy: TorrentTaskPolicy, selectedBytes: Long, uploadedBytes: Long, seedingSeconds: Double): String? =
     when {
         policy.seedMode == "stop" -> "stopped_manual"

@@ -4,14 +4,15 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSize, Qt, Signal, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
                                QHBoxLayout, QInputDialog, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
                                QTabWidget, QVBoxLayout, QWidget)
 from shared.engine.errors import MediaError
 from shared.engine.extract import SilentLogger
 from shared.engine.policy import parse_cookies
+from shared.engine.runtime_paths import bundled
 
 from ..config import (CLOSE_MODES, FROZEN, OPEN_MODES, THEME_MODES, TORRENT_DEFAULTS, TORRENT_MAX_LIMIT_KBPS,
                       relative_folder, valid_torrent_port)
@@ -37,7 +38,7 @@ GUARD_LABELS = {
 }
 SECTIONS = ("常规与外观", "下载与路径", "网络与登录", "自动化与机器人", "工具", "磁力下载", "关于")
 GENERAL, DOWNLOAD, NETWORK, AUTOMATION, TOOLS, TORRENT, ABOUT = range(len(SECTIONS))
-READONLY_SECTIONS = {TOOLS: "本机工具 · 只读", ABOUT: "关于拾影工坊 · 只读"}
+READONLY_SECTIONS = {TOOLS: "本机工具 · 只读", ABOUT: "关于直存 · 只读"}
 PREFERENCE_KEYS = {
     GENERAL: ("themeMode", "closeMode", "openMode", "openApps"),
     DOWNLOAD: ("destination", "downloadThreads", "downloadRetries", "autoSortBySuffix",
@@ -243,8 +244,15 @@ class SettingsView(QWidget):
     def add_about_section(self, layout):
         version = self.ctrl.snapshot["product"]["version"]
         info, body = card()
-        body.addWidget(label("关于拾影工坊", "sectionTitle"))
-        body.addWidget(label(f"当前版本：v{version}"))
+        heading = QHBoxLayout()
+        mark = label("")
+        mark.setPixmap(QIcon(str(bundled("desktop/app/ui/app_icon.png"))).pixmap(QSize(64, 64), self.devicePixelRatioF()))
+        heading.addWidget(mark)
+        title = QVBoxLayout()
+        title.addWidget(label("关于直存", "sectionTitle"))
+        title.addWidget(label(f"当前版本：v{version}"))
+        heading.addLayout(title, 1)
+        body.addLayout(heading)
         body.addWidget(label("本地优先的视频、文件与磁力下载和格式转换工具。", "muted", True))
         project_url = label(f"项目地址：{PROJECT_URL}", "muted", True)
         project_url.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)

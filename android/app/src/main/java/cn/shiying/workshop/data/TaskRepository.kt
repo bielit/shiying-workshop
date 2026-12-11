@@ -25,7 +25,8 @@ data class LocalJob(val id: String, val batch: String, val title: String, val ki
 data class LocalAsset(val id: String, val owner: String, val uri: String, val name: String, val mime: String,
     val size: Long, val sha256: String, val duration: Long?, val pending: Boolean,
     val created: Long = System.currentTimeMillis(), val category: String = "media",
-    val sourceUrl: String? = null, val displayFolder: String? = null, val folderUri: String? = null)
+    val sourceUrl: String? = null, val displayFolder: String? = null, val folderUri: String? = null,
+    val treeStageName: String? = null)
 data class EnqueueItem(val title: String, val kind: String, val options: JSONObject, val url: String? = null,
     val id: String = newId())
 data class ParseHistory(val id: String, val title: String, val sourceUrl: String, val isX: Boolean,
@@ -318,10 +319,10 @@ class TaskRepository(private val helper: TaskDb, private val secrets: SecretStor
     @Synchronized
     fun recordAsset(asset: LocalAsset) {
         db.execSQL("""INSERT OR REPLACE INTO assets(id,owner,uri,name,mime,size,sha256,duration,pending,
-            created,category,source_url,display_folder,folder_uri) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            created,category,source_url,display_folder,folder_uri,tree_stage_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             arrayOf<Any?>(asset.id, asset.owner, asset.uri, asset.name, asset.mime, asset.size, asset.sha256, asset.duration,
                 if (asset.pending) 1 else 0, asset.created, asset.category, asset.sourceUrl, asset.displayFolder,
-                asset.folderUri))
+                asset.folderUri, asset.treeStageName))
         refreshAssets()
     }
 
@@ -340,7 +341,7 @@ class TaskRepository(private val helper: TaskDb, private val secrets: SecretStor
     @Synchronized
     fun recoverPublished(owner: String) {
         db.execSQL("""UPDATE jobs SET state='completed',stage='publish',details='{"percent":100}'
-            WHERE id=? AND state='paused'""", arrayOf(owner))
+            WHERE id=? AND state IN ('paused','queued')""", arrayOf(owner))
         refreshJobs()
     }
 
@@ -405,7 +406,7 @@ class TaskRepository(private val helper: TaskDb, private val secrets: SecretStor
     }
     private fun Cursor.asset() = LocalAsset(getString(0), getString(1), getString(2), getString(3),
         getString(4), getLong(5), getString(6), if (isNull(7)) null else getLong(7), getInt(8) != 0,
-        getLong(9), getString(10), getString(11), getString(12), getString(13))
+        getLong(9), getString(10), getString(11), getString(12), getString(13), getString(14))
 
     private fun queryJobs(where: String, args: Array<String>, order: String): List<LocalJob> =
         db.rawQuery("""SELECT j.id,s.batch_id,s.title,s.kind,j.state,j.stage,j.attempt,j.options,j.details

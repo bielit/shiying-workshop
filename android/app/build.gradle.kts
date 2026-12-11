@@ -70,7 +70,7 @@ android {
     compileSdk = 36
     buildToolsVersion = "36.1.0"
     defaultConfig {
-        applicationId = "cn.shiying.workshop"
+        applicationId = "cn.zhicun.app"
         minSdk = 29
         targetSdk = 36
         versionCode = productVersionCode

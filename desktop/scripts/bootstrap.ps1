@@ -44,7 +44,7 @@ function Step([string]$Name) {
     if (-not $script:Form) {
         Add-Type -AssemblyName System.Windows.Forms, System.Drawing
         $script:Form = New-Object Windows.Forms.Form
-        $script:Form.Text = '拾影工坊 · 准备本机工具'
+        $script:Form.Text = '直存 · 准备本机工具'
         $script:Form.ClientSize = New-Object Drawing.Size(480, 154)
         $script:Form.StartPosition = 'CenterScreen'
         $script:Form.FormBorderStyle = 'FixedDialog'
@@ -217,7 +217,7 @@ function Prepare {
         $urls.Add('https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip')
         $urls.Add('https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip')
         try {
-            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/GyanD/codexffmpeg/releases/latest' -Headers @{ 'User-Agent' = 'ShiyingWorkshop/1.0' } -TimeoutSec 15 -ErrorAction Stop
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/GyanD/codexffmpeg/releases/latest' -Headers @{ 'User-Agent' = 'Zhicun/1.0' } -TimeoutSec 15 -ErrorAction Stop
             $asset = $rel.assets | Where-Object { $_.name -like '*essentials_build.zip' } | Select-Object -First 1
             if ($asset -and $asset.browser_download_url) { $urls.Add([string]$asset.browser_download_url) }
         } catch {}
@@ -272,7 +272,7 @@ try {
     if (Test-Path -LiteralPath (Split-Path -Parent $Log)) { Log '无法获取准备程序的运行权限' }
     if (-not $PrepareOnly) {
         Add-Type -AssemblyName System.Windows.Forms
-        [Windows.Forms.MessageBox]::Show('无法准备本机工具。请确认项目可以写入，或稍后重新双击打开。', '拾影工坊') | Out-Null
+        [Windows.Forms.MessageBox]::Show('无法准备本机工具。请确认项目可以写入，或稍后重新双击打开。', '直存') | Out-Null
     }
     exit 1
 } finally {

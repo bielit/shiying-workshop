@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "拾影工坊局域网联动",
+    "title": "直存局域网联动",
     "version": "v1"
   },
   "servers": [

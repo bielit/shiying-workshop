@@ -3,6 +3,7 @@ import contextlib
 import http.client
 import io
 import ipaddress
+import re
 import socket
 import ssl
 import statistics
@@ -12,12 +13,14 @@ import time
 from collections import deque
 from http.cookiejar import CookieJar
 from urllib.error import HTTPError
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 from urllib.request import Request, getproxies, proxy_bypass
 
 from .errors import MediaError, describe, diagnostic_host
 from .policy import addresses, parts
 from .runtime_paths import FROZEN
+
+NETWORK_TIMEOUT = 15
 
 
 def tls_context():
@@ -29,14 +32,25 @@ def tls_context():
     return context
 
 
-def proxy_url(value):
+def proxy_url(value, *, username=None, password=None):
     try:
-        value = value if "://" in value else "http://" + value
-        u = urlsplit(value)
-        if (u.scheme not in ("http","https","socks5","socks5h") or not u.hostname
-                or not u.port or u.path or u.query or u.fragment or "\\" in value
-                or any(ord(c) <= 32 for c in value)):
+        if (not isinstance(value, str) or "\\" in value or "?" in value or "#" in value
+                or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)):
             raise ValueError
+        value = (value if "://" in value else "http://" + value).rstrip("/")
+        u = urlsplit(value)
+        authority = u.netloc.rsplit("@", 1)[-1]
+        if (u.scheme not in ("http", "https", "socks5", "socks5h") or not u.hostname
+                or not u.port or u.path or u.netloc.count("@") > 1
+                or not re.fullmatch(r"(?:\[[0-9A-Fa-f:.]+\]|[\w.-]+):[0-9]+", authority)
+                or re.search(r"%(?![0-9A-Fa-f]{2})", u.netloc)
+                or any(ord(c) < 32 or ord(c) == 127 for c in unquote(u.netloc))):
+            raise ValueError
+        if username is not None or password is not None:
+            if any(item is not None and not isinstance(item, str) for item in (username, password)):
+                raise ValueError
+            credentials = quote(username or "", safe="") + ":" + quote(password or "", safe="")
+            return proxy_url(f"{u.scheme}://{credentials}@{authority}")
         return value
     except (AttributeError, TypeError, ValueError):
         raise MediaError("PROXY") from None
@@ -185,7 +199,7 @@ class MetadataBudget:
 
 
 class Transport:
-    def __init__(self, mode="system", url=None, *, jar=None, resolver=None, timeout=15,
+    def __init__(self, mode="system", url=None, *, jar=None, resolver=None, timeout=NETWORK_TIMEOUT,
                  allow_loopback=False, remote=False, allow_fake_ip=None):
         if mode not in ("manual","system","direct"):
             raise MediaError("PROXY")

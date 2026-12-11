@@ -264,7 +264,7 @@ class ConvertView(QWidget):
         try:
             sources = self.ctrl.local(list(additions.values()))
             if sources is None:
-                self.show_feedback("后台引擎仍是旧版本，请退出并停止后台引擎，再重新打开拾影工坊。")
+                self.show_feedback("后台引擎仍是旧版本，请退出并停止后台引擎，再重新打开直存。")
                 return
         except MediaError as exc:
             if exc.code == "MEDIA_TOOLS_MISSING":

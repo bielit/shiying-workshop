@@ -15,10 +15,12 @@ import java.util.Locale
 
 data class ProxySettings(val address: String = "", val username: String = "", val password: String = "") {
     fun endpoint(): URI {
-        val source = address.trim().let { if ("://" in it) it else "http://$it" }
-        val uri = runCatching { URI(source) }.getOrNull()
-        if (uri == null || uri.scheme !in setOf("http", "socks5", "socks5h") || uri.host == null ||
-            uri.port !in 1..65535 || uri.userInfo != null || !uri.rawPath.isNullOrEmpty() ||
+        val source = address.trim().trimEnd('/').let { if ("://" in it) it else "http://$it" }
+        val uri = if (address.any { it.isISOControl() }) null else runCatching { URI(source) }.getOrNull()
+        val scheme = uri?.scheme?.lowercase(Locale.ROOT)
+        if (uri == null || scheme !in setOf("http", "socks5", "socks5h") || uri.host == null ||
+            uri.port !in 1..65535 || uri.rawUserInfo != null || '%' in uri.rawAuthority ||
+            !uri.rawPath.isNullOrEmpty() ||
             uri.rawQuery != null || uri.rawFragment != null) {
             throw WorkshopException("请填写代理地址和端口，例如 127.0.0.1:7890。")
         }
@@ -26,7 +28,7 @@ data class ProxySettings(val address: String = "", val username: String = "", va
         if (username.any { it == ':' || it.isISOControl() } || password.any { it.isISOControl() }) {
             throw WorkshopException("请检查代理用户名和密码。")
         }
-        return uri
+        return URI("$scheme://${uri.rawAuthority}")
     }
 
     fun workerPayload(): JSONObject {

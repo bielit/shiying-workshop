@@ -54,6 +54,7 @@ class TorrentCoordinator internal constructor(
 
     private var initialized = false
     private var engine: TorrentEngine? = null
+    private var engineNetwork: CurrentNetwork? = null
     private var service: TorrentService? = null
     private var startRequested = false
     private var startDeferred = false
@@ -139,12 +140,10 @@ class TorrentCoordinator internal constructor(
 
     suspend fun resume(taskId: String) = command {
         val task = requireTask(taskId)
-        val retryDownload = task.contentState == "failed" && task.errorCode == "download" &&
-            task.policy.manifest && task.userIntent != "cancel"
-        require(retryDownload || task.userIntent == "pause" && eligibleState(task)) { "该任务当前无法继续。" }
+        val state = requireNotNull(task.contentStateAfterResume()) { "该任务当前无法继续。" }
         ensureUnique(task)
         timedOut = false
-        repository.save(task.copy(contentState = if (retryDownload) "queued" else task.contentState,
+        repository.save(task.copy(contentState = state,
             userIntent = "run", errorCode = null, errorMessage = null, updatedAt = now()))
     }
 
@@ -264,12 +263,12 @@ class TorrentCoordinator internal constructor(
                     startDeferred = true
                 }
                 publishing?.second?.cancel()
-                val running = tasks.value.filter { it.userIntent == "run" && eligibleState(it) }
+                val running = tasks.value.filter { it.userIntent == "run" && it.isTorrentWorkEligible() }
                 if (timeout) {
                     mutableNotice.value = "系统后台运行时限已到。打开应用后可以手动继续。"
                     for (task in running) {
                         repository.save(task.copy(userIntent = "pause",
-                            contentState = if (task.contentState in setOf("downloading", "publishing")) "queued" else task.contentState,
+                            contentState = task.contentStateAfterPause(),
                             updatedAt = now()))
                     }
                 } else for (task in running.filter { it.contentState == "downloading" }) {
@@ -285,14 +284,14 @@ class TorrentCoordinator internal constructor(
     }
 
     internal suspend fun pauseAll() = command {
-        for (task in tasks.value.filter { it.userIntent == "run" && eligibleState(it) }) pauseTask(task)
+        for (task in tasks.value.filter { it.userIntent == "run" && it.isTorrentWorkEligible() }) pauseTask(task)
     }
 
     private fun pauseTask(input: TorrentTask) {
-        if (input.userIntent != "run" || !eligibleState(input)) return
+        if (input.userIntent != "run" || !input.isTorrentWorkEligible()) return
         val task = dropHandle(input.id) ?: input
         repository.save(task.copy(userIntent = "pause",
-            contentState = if (task.contentState in setOf("downloading", "publishing")) "queued" else task.contentState,
+            contentState = task.contentStateAfterPause(),
             updatedAt = now()))
         if (publishing?.first == task.id) publishing?.second?.cancel()
     }
@@ -309,10 +308,11 @@ class TorrentCoordinator internal constructor(
 
     private fun refreshSchedule() {
         val prefs = preferences.value
-        val (network, iface, vpnActive) = currentNetwork()
+        val activeNetwork = currentNetwork()
+        val (network, iface, vpnActive) = activeNetwork
         val wifiBlocked = wifiPaused(prefs, network)
         val linkBlocked = wifiBlocked || network == TorrentNetwork.OFFLINE
-        val candidates = tasks.value.asReversed().filter { it.userIntent == "run" && eligibleState(it) }
+        val candidates = tasks.value.asReversed().filter { it.userIntent == "run" && it.isTorrentWorkEligible() }
         val guarded = candidates.filter { wifiBlocked }.associate { task ->
             task.id to TorrentLiveStats(wantedDone = task.downloadedBytes, wantedTotal = task.selectedBytes, wifiPaused = true)
         }
@@ -362,7 +362,8 @@ class TorrentCoordinator internal constructor(
         if (publishing == null) publishable.firstOrNull()?.let(::startPublishing)
         if (policy != null) {
             val targetInterface = if (prefs.wifiOnly) iface else null
-            if (engine != null && (engine?.network != policy || engine?.interfaceName != targetInterface)) shutdownEngine()
+            if (engine != null && (engineNetwork != activeNetwork || engine?.network != policy ||
+                engine?.interfaceName != targetInterface)) shutdownEngine()
             val wanted = buildMap<String, Pair<TorrentTask, TorrentWork>> {
                 for (work in TorrentWork.entries) networkTasks.filter { phase(it) == work }.take(2)
                     .forEach { put(it.id, it to work) }
@@ -376,6 +377,7 @@ class TorrentCoordinator internal constructor(
                 try {
                     require("arm64-v8a" in Build.SUPPORTED_ABIS)
                     engine = TorrentEngine(disk, policy, prefs, targetInterface)
+                    engineNetwork = activeNetwork
                 } catch (e: LinkageError) {
                     Log.e("ShiyingTorrent", "native torrent engine load failed", e)
                     for ((task, work) in wanted.values) engineFailure(task, work, "这部手机暂时无法使用磁力下载。")
@@ -443,7 +445,7 @@ class TorrentCoordinator internal constructor(
                     TorrentWork.DOWNLOAD -> {
                         val current = task.withProgress(sample)
                         if (sample.complete) {
-                            running.remove(id)
+                            reportCheckpoint(id, running.remove(id))
                             repository.save(current.copy(contentState = "queued", downloadedBytes = task.selectedBytes,
                                 policy = task.policy.copy(verified = true), updatedAt = now()))
                         } else progress += current
@@ -531,8 +533,8 @@ class TorrentCoordinator internal constructor(
         val task = repository.find(id)
         val running = engine ?: return task
         if (id !in running.ids()) return task
-        val sample = if (save) runCatching { running.sample(id) }.getOrNull() else null
-        running.remove(id, save)
+        val sample = if (save) runCatching { running.sample(id, checkpoint = false) }.getOrNull() else null
+        reportCheckpoint(id, running.remove(id, save))
         mutableStats.value = mutableStats.value - id
         return if (task != null && sample != null) task.withProgress(sample) else task
     }
@@ -540,24 +542,30 @@ class TorrentCoordinator internal constructor(
     private fun shutdownEngine() {
         val running = engine ?: return
         engine = null
+        engineNetwork = null
         val finalProgress = running.ids().mapNotNull { id ->
             val task = repository.find(id) ?: return@mapNotNull null
-            val sample = runCatching { running.sample(id) }.getOrNull() ?: return@mapNotNull null
-            task.withProgress(sample)
+            val sample = runCatching { running.sample(id, checkpoint = false) }.getOrNull()
+            if (sample != null) task.withProgress(sample) else task
         }
         try {
-            running.stop()
+            running.stop().forEach { (id, saved) -> reportCheckpoint(id, saved) }
         } finally {
             mutableStats.value = emptyMap()
-            repository.saveProgress(finalProgress)
+            repository.saveProgress(finalProgress, force = true)
         }
+    }
+
+    private fun reportCheckpoint(id: String, saved: Boolean) {
+        if (!saved) Log.w("ShiyingTorrent", "torrent resume checkpoint failed or timed out: $id")
     }
 
     private fun finishSharing(task: TorrentTask, state: String) {
         val current = dropHandle(task.id, save = false) ?: task
         repository.save(task.copy(shareState = state, userIntent = "stop_seed",
             downloadedBytes = maxOf(task.downloadedBytes, current.downloadedBytes),
-            uploadedBytes = maxOf(task.uploadedBytes, current.uploadedBytes), updatedAt = now()))
+            uploadedBytes = maxOf(task.uploadedBytes, current.uploadedBytes),
+            seedingSeconds = maxOf(task.seedingSeconds, current.seedingSeconds), updatedAt = now()))
         runCatching { disk.cleanPayload(task.id) }
     }
 
@@ -576,10 +584,6 @@ class TorrentCoordinator internal constructor(
     private fun cleanCancelled(id: String) {
         if (runCatching { publisher.reconcile(id) }.isSuccess) runCatching { disk.cleanTask(id) }
     }
-
-    private fun eligibleState(task: TorrentTask): Boolean =
-        task.contentState in setOf("metadata", "queued", "downloading", "publishing") ||
-            task.contentState == "published" && task.shareState == "seeding"
 
     private fun phase(task: TorrentTask): TorrentWork? = when {
         task.contentState == "metadata" -> TorrentWork.METADATA
@@ -609,6 +613,7 @@ class TorrentCoordinator internal constructor(
         val type: TorrentNetwork = TorrentNetwork.OFFLINE,
         val interfaceName: String? = null,
         val vpnActive: Boolean = false,
+        val handle: Network? = null,
     )
 
     private fun currentNetwork(): CurrentNetwork {
@@ -620,7 +625,7 @@ class TorrentCoordinator internal constructor(
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> TorrentNetwork.MOBILE
             else -> TorrentNetwork.OTHER
         }
-        return CurrentNetwork(type, connectivity.getLinkProperties(network)?.interfaceName, vpnActive)
+        return CurrentNetwork(type, connectivity.getLinkProperties(network)?.interfaceName, vpnActive, network)
     }
 
     private fun resolvePolicy(prefs: TorrentPreferences, vpnActive: Boolean) =
@@ -642,10 +647,10 @@ class TorrentCoordinator internal constructor(
         totalBytes = parsed.files.filterNot { it.isPad }.sumOf { it.sizeBytes }, updatedAt = now(),
     )
 
-    private fun TorrentTask.withProgress(sample: TorrentEngineSample) = copy(
-        downloadedBytes = if (policy.verified) selectedBytes else sample.stats.wantedDone.coerceIn(0, selectedBytes),
+    private fun TorrentTask.withProgress(sample: TorrentEngineSample) = checkNotNull(mergeProgress(copy(
+        downloadedBytes = if (policy.verified) selectedBytes else sample.stats.wantedDone,
         uploadedBytes = sample.uploaded, seedingSeconds = sample.seedingSeconds, updatedAt = now(),
-    )
+    ), force = true))
 
     private fun <T> parseUserInput(parse: () -> T): T = try {
         parse()

@@ -573,7 +573,7 @@ class TorrentP2Tests(unittest.TestCase):
         self.assertEqual(self.engine.torrents.call("status", {})["torrentCount"], 0)
         self.assertFalse((private / "collection" / "a.bin").exists())
         self.assertTrue(any("parts" in p.name.lower() for p in private.iterdir()), list(private.iterdir()))
-        target = self.root / "downloads" / "collection"
+        target = self.root / "直存" / "collection"
         self.assertEqual([p.relative_to(target).as_posix() for p in target.rglob("*")], ["b.bin"])
         self.assertEqual(hashlib.sha256((target / "b.bin").read_bytes()).digest(), hashlib.sha256(B).digest())
         sync = self.engine.sync()["snapshot"]
@@ -598,7 +598,7 @@ class TorrentP2Tests(unittest.TestCase):
         self.assertEqual(len(row["infohash_v2"]), 64)
         self.assertFalse(self.engine.torrents.jobs()[0]["isMultiFile"])
         self.download(task_id, port, index=0)
-        self.assertEqual((self.root / "downloads" / "v2.bin").read_bytes(), B)
+        self.assertEqual((self.root / "直存" / "v2.bin").read_bytes(), B)
 
     def test_share_ratio_stops_real_upload_even_after_default_change(self):
         self.install()
@@ -639,7 +639,7 @@ class TorrentP2Tests(unittest.TestCase):
         elapsed[0] += 61
         self.wait(lambda: self.state(task_id, "share_state", "stopped_time"))
         self.assertEqual(self.engine.torrents.call("status", {})["torrentCount"], 0)
-        self.assertEqual((self.root / "downloads" / "timer").read_bytes(), B)
+        self.assertEqual((self.root / "直存" / "timer").read_bytes(), B)
 
     def test_forever_seeding_and_two_real_legacy_download_slots(self):
         self.install()
@@ -734,7 +734,7 @@ class TorrentP2Tests(unittest.TestCase):
         with patch.object(torrent_publish, "_copy", side_effect=interrupted_copy):
             self.engine.execute("torrent_confirm", [task_id, [1]])
             self.wait_download(task_id, port, "failed")
-        destination = self.root / "downloads"
+        destination = self.root / "直存"
         self.assertEqual(list(destination.glob("*.pending")), [])
         self.assertEqual(self.engine.execute("torrent_list_collections", []), [])
 

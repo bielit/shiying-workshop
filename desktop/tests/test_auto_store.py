@@ -330,7 +330,7 @@ class AutoStoreTests(unittest.TestCase):
         order = self.order()
         asset = self.asset(order)
         obj = Path(asset["localPath"])
-        external = self.root / "downloads" / "outside.bin"
+        external = self.root / "直存" / "outside.bin"
         os.link(obj, external)
         initial = digest(external)
         result = svc.delete_auto_asset(asset["assetId"])
@@ -338,7 +338,7 @@ class AutoStoreTests(unittest.TestCase):
         self.assertEqual(digest(external), initial)
         self.assertTrue(obj.is_file())
         with svc.repo.write() as db:
-            db.execute("UPDATE auto_assets SET relative_path='../downloads/outside.bin' WHERE id=?",
+            db.execute("UPDATE auto_assets SET relative_path='../直存/outside.bin' WHERE id=?",
                        (asset["assetId"],))
         svc.automation.files.sweep(force=True)
         self.assertTrue(obj.is_file())

@@ -56,6 +56,7 @@ class WorkshopApp : Application() {
     val ready by lazy {
         io.async {
             repo.initialize()
+            // Conversion input selection awaits ready, so recovery sees only pre-startup files.
             runCatching { publisher.recover() }
             torrents.initialize()
         }
@@ -269,19 +270,13 @@ class WorkshopApp : Application() {
         secrets.clear("submit-$id")
     }
 
-    fun enqueueLocal(media: List<Pair<PreviewMedia, TrackChoice>>, preset: String, advanced: JSONObject) {
+    fun enqueueOnPhone(media: List<Pair<PreviewMedia, TrackChoice>>, preset: String, advanced: JSONObject) {
         repo.enqueue(media.map { (item, choice) ->
             val opts = JSONObject().put("presetId", preset).put("advanced", advanced)
-            val source = item.source
-            if (source == null) {
-                opts.put("input", checkNotNull(item.localPath))
-                EnqueueItem(item.title, "local", opts)
-            } else {
-                opts.put("mediaId", item.mediaId).put("audioOnly", choice.video == null)
-                    .put("videoId", choice.video ?: JSONObject.NULL)
-                    .put("audioId", choice.audio ?: JSONObject.NULL)
-                EnqueueItem(item.title, "url", opts, source.selectedUrl)
-            }
+            opts.put("mediaId", item.mediaId).put("audioOnly", choice.video == null)
+                .put("videoId", choice.video ?: JSONObject.NULL)
+                .put("audioId", choice.audio ?: JSONObject.NULL)
+            EnqueueItem(item.title, "url", opts, checkNotNull(item.source).selectedUrl)
         })
     }
 

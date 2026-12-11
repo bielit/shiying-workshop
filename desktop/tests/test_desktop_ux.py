@@ -1,5 +1,6 @@
 import hashlib
 import os
+import random
 import socket
 import subprocess
 import tempfile
@@ -512,6 +513,29 @@ class DesktopUXTests(unittest.TestCase):
         audio = probe(destination / "纯音乐.wav", str(FFPROBE))
         self.assertEqual(audio["audio"][0]["codec"], "pcm_s16le")
         self.assertFalse(audio["video"])
+
+    def test_initial_page_is_lazy_and_24_searches_reuse_library_cards(self):
+        self.assertEqual(len(self.window._pages), 1)
+        assets = {}
+        for index in range(24):
+            _, asset_id, _ = self.make_asset(f"saved-{index:02}.mp4", 5,
+                                             "2026-01-01T00:00:00+00:00", category="media")
+            assets[index] = asset_id
+        self.sync()
+        self.assertEqual(len(self.window._pages), 1)
+        self.window.buttons[3].click()
+        library = self.window.library
+        self.assertEqual(len(self.window._pages), 2)
+        original = library.cards.copy()
+        self.assertEqual(len(original), 24)
+        indexes = list(assets)
+        random.Random(18419).shuffle(indexes)
+        for index in indexes:
+            library.search.setText(f"saved-{index:02}")
+            self.assertEqual(list(library.cards), [assets[index]])
+            self.assertIs(library.cards[assets[index]], original[assets[index]])
+        library.search.clear()
+        self.assertEqual(library.cards, original)
 
     def test_queue_opens_matching_library_section_clears_filter_scrolls_and_highlights(self):
         media_job, media, _ = self.make_asset("原始影片.mp4", 10, "2026-01-01T00:00:00+00:00", category="media")

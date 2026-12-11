@@ -13,9 +13,11 @@ from uuid import UUID
 
 from shared.engine.download import digest, file_extension
 from shared.engine.errors import MediaError
+from shared.engine.file_types import TYPES
+from shared.engine.filenames import clean_name
 
-from ..config import relative_folder
-from ..publish import TYPES, clean_name, commit
+from ..config import DEFAULT_DOWNLOAD_FOLDER, relative_folder
+from ..publish import commit
 from ..repository import dump, uid
 from .rules import MB, overlaps
 
@@ -77,7 +79,8 @@ class AutoStore:
                 settings = self.settings.data.copy()
         paths = {row["id"]: row["path"] for row in settings["savedPaths"]}
         base = paths.get(settings["savedPathId"]) or settings["destination"]
-        for location in (settings["destination"], *paths.values(), self.data / "downloads",
+        for location in (settings["destination"], *paths.values(), self.data / DEFAULT_DOWNLOAD_FOLDER,
+                         self.data / "downloads",
                          self.data / "work", self.data / "covers", self.data / "secrets"):
             if location:
                 yield location

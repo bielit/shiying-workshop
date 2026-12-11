@@ -1,9 +1,11 @@
 """Acceptance coverage for the four administration panels and their access controls."""
 import asyncio
+import random
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 import httpx
 
@@ -25,7 +27,7 @@ class Markup(HTMLParser):
         attrs = dict(attrs)
         if tag == "button" and "data-page" in attrs:
             self.nav.append(attrs["data-page"])
-        if tag == "script" or tag == "link":
+        if tag in ("script", "link", "img"):
             self.references.append(attrs.get("src") or attrs.get("href"))
 
 
@@ -61,7 +63,8 @@ class WebAdminTests(ApiFixture, unittest.TestCase):
             if name == "index.html":
                 markup.feed(response.text)
         self.assertEqual(markup.nav, ["overview", "queue", "temp", "settings"])
-        self.assertEqual(markup.references, ["/admin/admin.css", "/admin/admin.js"])
+        self.assertEqual(markup.references, ["/admin/favicon.png", "/admin/admin.css",
+                                             "/admin/admin.js", "/admin/logo.png"])
         self.assertLessEqual(total, 100 * 1024)
         for uri in ("/admin/secret.txt", "/admin/index.html", "/admin/../settings.json", "/admin/.git/config"):
             self.assertEqual(client.get(uri).status_code, 404)
@@ -264,6 +267,31 @@ class WebAdminTests(ApiFixture, unittest.TestCase):
             lease.__exit__(None, None, None)
         self.assertEqual(admin.get(ADMIN + "/temp").json()["count"], 0)
         self.assertFalse(Path(view["result"]["assets"][0]["localPath"]).exists())
+
+    def test_24_proxy_forms_match_desktop_normalization(self):
+        admin, write = self.logged_in()
+        rng = random.Random(43584)
+        user, password = "test@name", "test/#?密"
+        for index in range(24):
+            scheme = rng.choice(("", "http://", "https://", "socks5h://"))
+            host = rng.choice(("proxy.example.invalid", "127.0.0.1", "[::1]"))
+            authority = f"{host}:{rng.choice((80, 443, 1080, 8080))}"
+            address = scheme + authority + "/" * rng.randrange(4)
+            combined = (scheme or "http://") + quote(user, safe="") + ":" + quote(password, safe="") + "@" + authority
+            with self.subTest(index=index):
+                res = admin.put(ADMIN + "/proxy", json={"mode": "manual", "address": address,
+                                                        "username": user, "password": password}, headers=write)
+                self.assertEqual(res.status_code, 204, res.text)
+                self.assertEqual(self.secret.read("proxy.dpapi"), combined)
+                display = self.engine.settings.get("proxyAddress")
+                self.engine.set_proxy("manual", combined + "/")
+                self.assertEqual(self.secret.read("proxy.dpapi"), combined)
+                self.assertEqual(self.engine.settings.get("proxyAddress"), display)
+                bad = address.rstrip("/") + rng.choice(("/?a=b", "#", "/path", "\\", "%0a"))
+                rejected = admin.put(ADMIN + "/proxy", json={"mode": "manual", "address": bad,
+                                                             "username": user, "password": password}, headers=write)
+                self.assertEqual(rejected.status_code, 422)
+                self.assertEqual(self.secret.read("proxy.dpapi"), combined)
 
     def test_proxy_and_x_credentials_are_write_only(self):
         admin, write = self.logged_in()

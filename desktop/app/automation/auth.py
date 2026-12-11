@@ -16,6 +16,8 @@ SCRYPT = {"n": 32768, "r": 8, "p": 1}
 COOKIE = "shiying_admin"
 PREFIXES = {"admin": "sy_admin", "bot": "sy_bot"}
 TOKEN = re.compile(r"(sy_admin|sy_bot)\.([0-9a-f]{24})\.([A-Za-z0-9_-]{43})")
+LOGIN_COOLDOWN = 300
+LOGIN_RECORD_TTL = 3600
 
 
 class AccessError(Exception):
@@ -62,6 +64,18 @@ class AutoAuth:
         self.lock = RLock()
         self.sessions = {}
         self.keys = {}
+        self.next_prune = 0
+
+    def prune_login_limits(self):
+        with self.lock:
+            now = self.clock()
+            if now < self.next_prune:
+                return
+            self.next_prune = now + 60
+            with self.repo.write() as db:
+                db.execute("""DELETE FROM auto_login_limits
+                    WHERE locked_until<=? AND last_failure_at<=?""",
+                           (now - LOGIN_RECORD_TTL, now - LOGIN_RECORD_TTL))
 
     def _secret(self, name):
         with self.repo.lock:
@@ -210,13 +224,15 @@ class AutoAuth:
                 sid, csrf = b64(secrets.token_bytes(32)), b64(secrets.token_bytes(32))
                 self.sessions[sid] = Session(csrf, now, now)
                 return sid, csrf
-            failures = (row["failures"] if row and not row["locked_until"] else 0) + 1
+            failures = (row["failures"] if row and not row["locked_until"]
+                        and row["last_failure_at"] > now - LOGIN_RECORD_TTL else 0) + 1
             with self.repo.write() as db:
-                db.execute("""INSERT INTO auto_login_limits VALUES (?,?,?)
-                    ON CONFLICT(bucket) DO UPDATE SET failures=excluded.failures,locked_until=excluded.locked_until""",
-                           (bucket, failures, now + 300 if failures >= 5 else 0))
+                db.execute("""INSERT INTO auto_login_limits(bucket,failures,locked_until,last_failure_at)
+                    VALUES (?,?,?,?) ON CONFLICT(bucket) DO UPDATE SET failures=excluded.failures,
+                    locked_until=excluded.locked_until,last_failure_at=excluded.last_failure_at""",
+                           (bucket, failures, now + LOGIN_COOLDOWN if failures >= 5 else 0, now))
             if failures >= 5:
-                raise AccessError(429, "LOGIN_LOCKED", 300)
+                raise AccessError(429, "LOGIN_LOCKED", LOGIN_COOLDOWN)
             raise AccessError(401, "UNAUTHORIZED")
 
     @staticmethod

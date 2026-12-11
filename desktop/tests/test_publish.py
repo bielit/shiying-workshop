@@ -12,7 +12,7 @@ class PublishTests(unittest.TestCase):
     def test_clean(self):
         self.assertEqual(clean_name(" .CoM1.作品. "), "_CoM1.作品")
         self.assertEqual(clean_name('片:<"段>*?'), "片___段___")
-        self.assertEqual(clean_name(".."), "拾影作品")
+        self.assertEqual(clean_name(".."), "直存作品")
         self.assertLessEqual(len(str(candidate(Path("D:/作品"), "😀" * 300, ".mp4", 2)).encode("utf-16-le")) // 2, 240)
 
     @patch("desktop.app.publish.probe", return_value={"video": [{}], "audio": [], "durationMs": 1000})

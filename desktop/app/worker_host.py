@@ -24,6 +24,47 @@ from .platform_win.job_object import JobObject
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 MAX_MESSAGE = 8 * 1024 * 1024
+AUTOMATION_STAGE_LIMITS = {
+    "download": (20 * 60, 90),
+    "convert": (30 * 60, 180),
+}
+PROGRESS_COUNTERS = {"download": ("receivedBytes", "completedSegments"), "convert": ("processedMs",)}
+
+
+class StageDeadline:
+    def __init__(self, limits, clock=time.monotonic):
+        self.limits, self.clock = limits, clock
+        self.stage = None
+        self.started = self.advanced = None
+        self.counters = {}
+
+    def observe(self, kind, data):
+        stage = data.get("stage")
+        if kind not in ("progress", "checkpoint") or stage not in self.limits:
+            return
+        if self.stage == "convert" and stage == "download":
+            return
+        now = self.clock()
+        if stage != self.stage:
+            self.stage = stage
+            self.started = self.advanced = now
+            self.counters.clear()
+        track = data.get("trackIndex", 0) if stage == "download" else 0
+        if type(track) is not int or track not in (0, 1):
+            return
+        for counter in PROGRESS_COUNTERS[stage]:
+            value = data.get(counter)
+            key = track, counter
+            if type(value) is int and value > self.counters.get(key, 0):
+                self.counters[key] = value
+                self.advanced = now
+
+    def expired(self):
+        if self.stage is None:
+            return False
+        total, idle = self.limits[self.stage]
+        now = self.clock()
+        return now - self.started >= total or now - self.advanced >= idle
 
 
 def python_console():
@@ -56,6 +97,7 @@ class WorkerHost:
         events = queue.Queue(maxsize=256)
         proc = None
         reader_stop = threading.Event()
+        deadline = StageDeadline(AUTOMATION_STAGE_LIMITS) if payload.get("automationLimits") else None
 
         def put(event):
             while not reader_stop.is_set():
@@ -120,6 +162,9 @@ class WorkerHost:
                     stopped, stop_at = requested, time.monotonic() + (0 if local else 8)
                 if stop_at is not None and time.monotonic() >= stop_at:
                     break
+                if not stopped and deadline and deadline.expired():
+                    from shared.engine.errors import describe
+                    return "error", describe(MediaError("SERVICE_TIMEOUT"), deadline.stage)
                 try:
                     msg = events.get(timeout=.1)
                 except queue.Empty:
@@ -145,6 +190,8 @@ class WorkerHost:
                 elif kind in ("error", "done"):
                     return kind, data
                 elif not stopped and kind in ("progress", "checkpoint", "metadata"):
+                    if deadline and kind in ("progress", "checkpoint"):
+                        deadline.observe(kind, data)
                     on_event(kind, data)
             if command() or force.is_set():
                 return "done", {"state": "cancelled" if command() == "cancel" else "paused"}

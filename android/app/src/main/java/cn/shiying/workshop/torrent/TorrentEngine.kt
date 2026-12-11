@@ -17,6 +17,7 @@ import org.libtorrent4j.alerts.Alert
 import org.libtorrent4j.alerts.AlertType
 import org.libtorrent4j.alerts.MetadataReceivedAlert
 import org.libtorrent4j.alerts.SaveResumeDataAlert
+import org.libtorrent4j.alerts.SaveResumeDataFailedAlert
 import org.libtorrent4j.alerts.TorrentAlert
 import org.libtorrent4j.swig.address
 import org.libtorrent4j.swig.add_torrent_params
@@ -33,8 +34,6 @@ import org.libtorrent4j.swig.settings_pack.proxy_type_t as ProxyType
 import org.libtorrent4j.swig.settings_pack.string_types as TextKey
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 // libtorrent 2.1's override flags are not exposed by libtorrent4j 2.1.0-39.
@@ -59,7 +58,7 @@ internal class TorrentEngine(
 ) {
     private class Running(val handle: TorrentHandle, val phase: TorrentWork, val task: TorrentTask,
         val originalTrackers: List<String>) {
-        val checkpoint = AtomicReference<CountDownLatch?>()
+        val checkpoint = AtomicReference<TorrentCheckpoint?>()
         val started = SystemClock.elapsedRealtime()
         var previousSample = started
         var previousUpload = 0L
@@ -85,15 +84,10 @@ internal class TorrentEngine(
                         if (job != null) handle.replaceTrackers(job.originalTrackers.map(::tracker))
                     }
                 }
-                is SaveResumeDataAlert -> if (job != null) {
-                    try {
-                        val bytes = AddTorrentParams.writeResumeDataBuf(alert.params())
-                        if (bytes.size <= MAX_RESUME_BYTES) disk.write(resumeFile(job.task.id), bytes)
-                    } finally {
-                        job.checkpoint.getAndSet(null)?.countDown()
-                    }
+                is SaveResumeDataAlert -> if (job != null) finishCheckpoint(job) {
+                    saveTorrentCheckpoint(resumeFile(job.task.id), AddTorrentParams.writeResumeDataBuf(alert.params()))
                 }
-                else -> job?.checkpoint?.getAndSet(null)?.countDown()
+                is SaveResumeDataFailedAlert -> if (job != null) finishCheckpoint(job) { false }
             }
         }
     }
@@ -116,7 +110,7 @@ internal class TorrentEngine(
         val payload = disk.payload(task.id)
         check(payload.isDirectory || payload.mkdirs())
         val originals = filterTrackers(task.source.trackers, udp = !network.usingProxy)
-        val trackers = (originals + if (task.isPrivate) emptyList() else network.extraTrackers).distinct()
+        val trackers = network.trackersForTask(originals, task.isPrivate)
         val metadata = phase == TorrentWork.METADATA
         val saved: AddTorrentParams?
         val params: AddTorrentParams
@@ -208,7 +202,7 @@ internal class TorrentEngine(
         return parsed
     }
 
-    fun sample(id: String): TorrentEngineSample? {
+    fun sample(id: String, checkpoint: Boolean = true): TorrentEngineSample? {
         val job = tasks[id] ?: return null
         val handle = job.handle
         val status = handle.status(true)
@@ -221,7 +215,7 @@ internal class TorrentEngine(
         }
         job.previousSample = now
         val complete = status.isFinished && status.totalWantedDone() == status.totalWanted()
-        if (job.phase != TorrentWork.METADATA && now - job.lastCheckpoint >= 30_000) {
+        if (checkpoint && job.phase != TorrentWork.METADATA && now - job.lastCheckpoint >= 30_000) {
             job.lastCheckpoint = now
             requestCheckpoint(job, pause = false)
         }
@@ -241,43 +235,60 @@ internal class TorrentEngine(
 
     fun remove(id: String, save: Boolean = true): Boolean {
         val job = tasks[id] ?: return true
-        job.handle.pause()
-        val saved = if (save && job.phase != TorrentWork.METADATA) {
-            // If a periodic checkpoint was queued just before the pause, request another after it.
-            job.checkpoint.get()?.await(750, TimeUnit.MILLISECONDS)
-            requestCheckpoint(job, pause = true)?.await(1500, TimeUnit.MILLISECONDS) == true
-        } else true
-        tasks.remove(id)
-        manager.remove(job.handle)
-        return saved
-    }
-
-    fun stop(checkpointMillis: Long = 1500L) {
         try {
-            freeze()
-            val waiters = tasks.values.filterNot { it.phase == TorrentWork.METADATA }
-                .mapNotNull { requestCheckpoint(it, pause = true) }
-            val deadline = SystemClock.elapsedRealtime() + checkpointMillis
-            waiters.forEach { it.await((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0), TimeUnit.MILLISECONDS) }
+            job.handle.pause()
+            if (!save || job.phase == TorrentWork.METADATA) return true
+            // A periodic request may precede pause. Only the subsequent flush counts as a saved pause.
+            if (job.checkpoint.get()?.awaitCompletion(750) == false) return false
+            return requestCheckpoint(job, pause = true)?.awaitSaved(1500) == true
         } finally {
-            manager.stop()
-            manager.removeListener(listener)
-            tasks.clear()
+            tasks.remove(id)
+            manager.remove(job.handle)
         }
     }
 
-    private fun requestCheckpoint(job: Running, pause: Boolean): CountDownLatch? {
+    fun stop(checkpointMillis: Long = 1500L): Map<String, Boolean> =
+        try {
+            freeze()
+            val deadline = SystemClock.elapsedRealtime() + checkpointMillis
+            fun remaining() = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+            val pending = tasks.values.filterNot { it.phase == TorrentWork.METADATA }.associateWith { it.checkpoint.get() }
+            val flushes = mutableMapOf<Running, TorrentCheckpoint?>()
+            for ((job, prior) in pending) if (prior == null) flushes[job] = requestCheckpoint(job, pause = true)
+            for ((job, prior) in pending) {
+                if (prior?.awaitCompletion(remaining()) == true && remaining() > 0) {
+                    flushes[job] = requestCheckpoint(job, pause = true)
+                }
+            }
+            pending.keys.associate { job -> job.task.id to (flushes[job]?.awaitSaved(remaining()) == true) }
+        } finally {
+            try {
+                manager.stop()
+            } finally {
+                manager.removeListener(listener)
+                tasks.clear()
+            }
+        }
+
+    private fun requestCheckpoint(job: Running, pause: Boolean): TorrentCheckpoint? {
         if (!job.handle.isValid) return null
-        val latch = CountDownLatch(1)
-        if (!job.checkpoint.compareAndSet(null, latch)) return job.checkpoint.get()
+        val request = TorrentCheckpoint()
+        if (!job.checkpoint.compareAndSet(null, request)) return null
         try {
             val flags = if (pause) TorrentHandle.FLUSH_DISK_CACHE else TorrentHandle.ONLY_IF_MODIFIED
             job.handle.saveResumeData(flags)
-        } catch (error: RuntimeException) {
-            job.checkpoint.compareAndSet(latch, null)
-            throw error
+        } catch (_: RuntimeException) {
+            job.checkpoint.compareAndSet(request, null)
+            request.complete(false)
         }
-        return latch
+        return request
+    }
+
+    private fun finishCheckpoint(job: Running, persist: () -> Boolean) {
+        val request = job.checkpoint.get() ?: return
+        val saved = runCatching(persist).getOrDefault(false)
+        job.checkpoint.compareAndSet(request, null)
+        request.complete(saved)
     }
 
     private fun resumeFile(id: String) = File(disk.taskDir(id), "resume.bin")
@@ -297,9 +308,7 @@ internal class TorrentEngine(
     }
 
     private fun matches(info: TorrentInfo, task: TorrentTask): Boolean {
-        val hashes = info.infoHashes()
-        return (task.infohashV1 == null || hashes.hasV1() && task.infohashV1 == hashes.v1.toHex()) &&
-            (task.infohashV2 == null || hashes.hasV2() && task.infohashV2 == Sha256Hash(hashes.swig().getV2()).toHex())
+        return matchesHashes(info.infoHashes(), task)
     }
 
     private fun limits(limit: Int) = load_torrent_limits().apply {
@@ -332,11 +341,14 @@ internal class TorrentEngine(
         val data = libtorrent.read_resume_data_ex(Vectors.bytes2byte_vector(bytes), error, limits(MAX_RESUME_BYTES))
         if (error.value() != 0) return null
         val params = AddTorrentParams(data)
-        val hash = params.infoHashes
-        if (task.infohashV1 != null && (!hash.hasV1() || hash.v1.toHex() != task.infohashV1)) return null
-        if (task.infohashV2 != null && (!hash.hasV2() || Sha256Hash(hash.swig().getV2()).toHex() != task.infohashV2)) return null
-        params
+        params.takeIf { matchesHashes(it.infoHashes, task) }
     }.getOrNull()
+
+    private fun matchesHashes(hashes: org.libtorrent4j.InfoHash, task: TorrentTask): Boolean =
+        task.matchesTorrentHashes(
+            if (task.infohashV1 != null && hashes.hasV1()) hashes.v1.toHex() else null,
+            if (task.infohashV2 != null && hashes.hasV2()) Sha256Hash(hashes.swig().getV2()).toHex() else null,
+        )
 
     private fun settings(): SettingsPack {
         val proxy = network.proxy
@@ -419,9 +431,5 @@ internal class TorrentEngine(
             check(error.value() == 0)
             add_rule(start, end, 1)
         }
-    }
-
-    private companion object {
-        const val MAX_RESUME_BYTES = 16 * 1024 * 1024
     }
 }

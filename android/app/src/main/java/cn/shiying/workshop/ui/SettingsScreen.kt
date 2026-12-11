@@ -109,7 +109,7 @@ fun SettingsScreen(model: WorkshopViewModel, settings: Map<String, String>,
                             Text("保存位置", style = MaterialTheme.typography.titleMedium)
                             ChoiceField("新成品", listOf("gallery" to "相册和音乐目录", "downloads" to "下载目录"),
                                 settings["destination"] ?: "gallery", { model.destination(it == "downloads") }, !model.busy)
-                            Secondary("文件会放进「拾影工坊」文件夹。")
+                            Secondary("文件会放进「直存」文件夹。")
                         }
 
 
@@ -204,7 +204,7 @@ fun SettingsScreen(model: WorkshopViewModel, settings: Map<String, String>,
                             model.message = "已复制项目地址"
                         }
                         SectionCard {
-                            Text("关于拾影工坊", style = MaterialTheme.typography.titleLarge)
+                            Text("关于直存", style = MaterialTheme.typography.titleLarge)
                             Text("当前版本 · v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleMedium)
                             Secondary("本地优先的视频、文件与磁力下载和格式转换工具。")
                             SelectionContainer {

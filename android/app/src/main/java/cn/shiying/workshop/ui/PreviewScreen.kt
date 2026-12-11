@@ -76,8 +76,7 @@ fun PreviewScreen(model: WorkshopViewModel, paired: Boolean, modifier: Modifier 
                     }
                     row.details.text("localCover")?.let { PreviewCover(it) }
                     val duration = row.details.number("durationMs")?.let { formatDuration(it) }
-                    val info = listOfNotNull(row.details.text("label"), duration,
-                        if (row.localPath != null) "本机文件" else null).joinToString(" · ")
+                    val info = listOfNotNull(row.details.text("label"), duration).joinToString(" · ")
                     if (info.isNotBlank()) Secondary(info)
                     val format = formats.getValue(row.key)
                     Text(format.sourceLabel, style = MaterialTheme.typography.bodyMedium)

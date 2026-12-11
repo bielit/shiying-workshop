@@ -15,10 +15,10 @@ def load():
     expected = {"presets.v1.json", "errors.zh-CN.json", "events.v1.schema.json",
                 "job.v1.schema.json", "lan-v1.openapi.json"}
     if manifest["version"] != VERSION or set(manifest["files"]) != expected:
-        raise ValueError("请更新拾影工坊")
+        raise ValueError("请更新直存")
     if any(hashlib.sha256((ROOT/name).read_bytes()).hexdigest()!=manifest.get("sha256",{}).get(name)
            for name in expected):
-        raise ValueError("契约文件不完整，请更新拾影工坊")
+        raise ValueError("契约文件不完整，请更新直存")
     documents = {name: read(name) for name in expected}
     presets = documents["presets.v1.json"]
     errors = documents["errors.zh-CN.json"]

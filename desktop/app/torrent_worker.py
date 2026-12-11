@@ -87,6 +87,21 @@ def _working_trackers(handle):
         return 0
 
 
+def _resume_endpoints(endpoints, *, loopback):
+    allowed = []
+    for host, port in endpoints:
+        if type(port) is not int or not 1 <= port <= 65535:
+            continue
+        try:
+            address = ipaddress.ip_address(host)
+            address = getattr(address, "ipv4_mapped", None) or address
+            if (address.is_loopback if loopback else public_ip(address)):
+                allowed.append((host, port))
+        except ValueError:
+            continue
+    return allowed
+
+
 class WorkerError(RuntimeError):
     def __init__(self, code, message):
         super().__init__(message)
@@ -486,16 +501,28 @@ class TorrentSession:
     def _options(self, task, info, magnet, resume):
         lt = self.lt
         params = lt.add_torrent_params()
-        if resume:
+        native = lt.torrent_info(info["torrentBytes"]) if info else None
+        if info:
+            self._native_manifest(native, info)
+        hashes = native.info_hashes() if info else lt.parse_magnet_uri(magnet["uri"]).info_hashes
+        if resume and info:
             try:
-                params = lt.read_resume_data(base64.b64decode(resume, validate=True))
+                restored = lt.read_resume_data(base64.b64decode(resume, validate=True))
+                if all(str(getattr(restored.info_hashes, kind)) == str(getattr(hashes, kind))
+                       for kind in ("v1", "v2")):
+                    loopback = self.loopback and self.proxy is None
+                    restored.peers = _resume_endpoints(restored.peers, loopback=loopback)
+                    restored.banned_peers = _resume_endpoints(restored.banned_peers, loopback=loopback)
+                    restored.dht_nodes = (
+                        _resume_endpoints(restored.dht_nodes, loopback=False)
+                        if self.config["enableDht"] and not (info["isPrivate"] or self.proxy or self.loopback) else [])
+                    params = restored
             except (RuntimeError, ValueError):
                 pass
         params.save_path = self._path(task)
         # An empty relative path keeps the partfile beside the payload tree.
         params.part_file_dir = ""
         params.storage_mode = lt.storage_mode_t.storage_mode_sparse
-        params.peers, params.banned_peers, params.dht_nodes = [], [], []
         params.renamed_files, params.url_seeds, params.http_seeds = {}, [], []
         params.file_priorities, params.piece_priorities = [], []
         params.tracker_tiers, params.trackers = [], []
@@ -506,11 +533,8 @@ class TorrentSession:
                         self._network_flags(info["isPrivate"] if info else False))
         if info:
             params.flags |= flags.upload_mode
-            params.ti = lt.torrent_info(info["torrentBytes"])
-            self._native_manifest(params.ti, info)
-            params.info_hashes = params.ti.info_hashes()
-        else:
-            params.info_hashes = lt.parse_magnet_uri(magnet["uri"]).info_hashes
+            params.ti = native
+        params.info_hashes = hashes
         return params
 
     @staticmethod
@@ -564,7 +588,8 @@ class TorrentSession:
         handle = self.session.add_torrent(params)
         record = {"taskId": task, "generation": generation, "handle": handle, "info": info,
                   "magnet": magnet, "selected": False, "run": info is None, "networkPaused": False,
-                  "extraTrackers": payload.get("extraTrackers", []), "finished": False}
+                  "extraTrackers": [] if info and info["isPrivate"] else payload.get("extraTrackers", []),
+                  "finished": False}
         self.handles[task] = record
         if info:
             info["files"] = self._native_manifest(handle.torrent_file(), info)
@@ -595,6 +620,8 @@ class TorrentSession:
             info["trackers"] = self._allowed_trackers(record["magnet"]["trackers"])
             handle.set_flags(self._network_flags(info["isPrivate"]))
             self._replace_trackers(handle, info["trackers"])
+            if info["isPrivate"]:
+                record["extraTrackers"] = []
             record["info"], record["run"] = info, False
             self.notify("metadata", self._metadata_payload(record, data=True))
         except (ValueError, TypeError, RuntimeError, AttributeError):

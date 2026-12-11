@@ -26,7 +26,7 @@ $evidence = Join-Path $project ".local\evidence\$runId"
 $reportPath = Join-Path $evidence 'verify-apk.json'
 $checks = New-Object 'System.Collections.Generic.List[object]'
 $report = [ordered]@{
-    runId = $runId; apk = $Apk; sizeBytes = $null; sha256 = $null
+    runId = $runId; apk = [IO.Path]::GetFileName($Apk); sizeBytes = $null; sha256 = $null
     versionName = $null; versionCode = $null; signerSha256 = $null
     packageName = $null; minSdk = $null; targetSdk = $null; abiMode = $Abi; abis = @(); passed = $false
     checks = $checks; tools = [ordered]@{}
@@ -43,8 +43,18 @@ function Find-ManifestElements([string]$Tree, [int]$Indent, [string]$Name) {
     [regex]::Matches($Tree, $pattern) | ForEach-Object Value
 }
 
+function Format-Evidence([string]$Value) {
+    foreach ($root in @($Apk, $workspace, $sdk, $env:USERPROFILE)) {
+        if (![string]::IsNullOrWhiteSpace($root)) {
+            $Value = $Value -replace [regex]::Escape($root), '<path>'
+            $Value = $Value -replace [regex]::Escape($root.Replace('\', '/')), '<path>'
+        }
+    }
+    return $Value
+}
+
 function Invoke-ApkTool([string]$Name, [string]$Command, [string[]]$ToolArgs) {
-    $result = [ordered]@{ path = $Command; exitCode = $null; stdout = ''; stderr = '' }
+    $result = [ordered]@{ file = [IO.Path]::GetFileName($Command); exitCode = $null; stdout = ''; stderr = '' }
     if (!(Test-Path -LiteralPath $Command -PathType Leaf)) {
         $result.stderr = '找不到工具。'
     } else {
@@ -59,10 +69,13 @@ function Invoke-ApkTool([string]$Name, [string]$Command, [string[]]$ToolArgs) {
             $result.stderr = $_.Exception.Message
         } finally { $ErrorActionPreference = $previous }
     }
+    $stdout = $result.stdout
+    $result.stdout = Format-Evidence $result.stdout
+    $result.stderr = Format-Evidence $result.stderr
     $report.tools[$Name] = $result
     $detail = if ($null -eq $result.exitCode) { $result.stderr } else { "退出码 $($result.exitCode)" }
     Add-Check $Name ($null -ne $result.exitCode -and $result.exitCode -eq 0) $detail
-    return $result.stdout
+    return $stdout
 }
 
 try {
@@ -71,7 +84,7 @@ try {
     Add-Check 'APK 文件存在' $exists
     if ($exists) {
         $Apk = $file.FullName
-        $report.apk = $Apk
+        $report.apk = $file.Name
         $report.sizeBytes = $file.Length
         $report.sha256 = (Get-FileHash -LiteralPath $Apk -Algorithm SHA256).Hash.ToLowerInvariant()
         $signature = Invoke-ApkTool '签名验证' (Join-Path $tools 'apksigner.bat') @('verify','--verbose','--print-certs',$Apk)
@@ -91,10 +104,10 @@ try {
         $report.targetSdk = [regex]::Match($badging, "(?m)^targetSdkVersion:'([0-9]+)'").Groups[1].Value
         $abiLine = [regex]::Match($badging, '(?m)^native-code:[^\r\n]*').Value
         $report.abis = @([regex]::Matches($abiLine, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
-        Add-Check '应用包名' ($report.packageName -in @('cn.shiying.workshop','cn.shiying.workshop.debug')) $report.packageName
+        Add-Check '应用包名' ($report.packageName -in @('cn.zhicun.app','cn.zhicun.app.debug')) $report.packageName
         Add-Check '应用版本名称' ($report.versionName -ceq $product.version) $report.versionName
         Add-Check '应用版本代码' ($report.versionCode -eq [string]$product.versionCode) $report.versionCode
-        if ($report.packageName -eq 'cn.shiying.workshop') {
+        if ($report.packageName -eq 'cn.zhicun.app') {
             Add-Check '正式发布仅限 arm64' ($Abi -eq 'arm64') $Abi
             Add-Check '与原发布证书一致' ($signers.Count -eq 1 -and $signers[0] -ceq $releaseSigner) $report.signerSha256
         }
@@ -144,7 +157,7 @@ try {
         } finally { $zip.Dispose() }
     }
 } catch {
-    Add-Check '验包执行' $false $_.Exception.Message
+    Add-Check '验包执行' $false (Format-Evidence $_.Exception.Message)
 } finally {
     $failed = @($checks | Where-Object { !$_.passed })
     $report.passed = $failed.Count -eq 0
@@ -156,7 +169,7 @@ try {
     }
     foreach ($item in $failed) { Write-Host "未通过：$($item.name) $($item.detail)" }
     Write-Host "验包：$($checks.Count - $failed.Count)/$($checks.Count) 项通过"
-    Write-Host "报告：$reportPath"
+    Write-Host "报告：.local/evidence/$runId/verify-apk.json"
 }
 if (!$report.passed) { exit 1 }
 exit 0

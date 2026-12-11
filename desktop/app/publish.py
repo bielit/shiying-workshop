@@ -1,53 +1,19 @@
+import errno
 import os
-import re
 import shutil
-import unicodedata
 from pathlib import Path
 
-from shared.engine.download import digest
+from shared.engine.download import digest, file_signature
 from shared.engine.errors import MediaError
+from shared.engine.file_types import TYPES
+from shared.engine.filenames import candidate, clean_name, utf16_length
 from shared.engine.probe import probe
 
 from .repository import uid, utc
 
-RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)$", re.I)
-TYPES = {".mp4": ("video", "video/mp4"), ".mkv": ("video", "video/x-matroska"),
-         ".m4v": ("video", "video/mp4"), ".mov": ("video", "video/quicktime"),
-         ".3gp": ("video", "video/3gpp"), ".3g2": ("video", "video/3gpp2"),
-         ".flv": ("video", "video/x-flv"), ".ogv": ("video", "video/ogg"),
-         ".mpeg": ("video", "video/mpeg"), ".mpg": ("video", "video/mpeg"),
-         ".oga": ("audio", "audio/ogg"),
-         ".webm": ("video", "video/webm"), ".avi": ("video", "video/x-msvideo"),
-         ".ts": ("video", "video/mp2t"), ".ogg": ("audio", "audio/ogg"),
-         ".opus": ("audio", "audio/ogg"), ".mka": ("audio", "audio/x-matroska"),
-         ".aac": ("audio", "audio/aac"), ".wav": ("audio", "audio/wav"),
-         ".flac": ("audio", "audio/flac"), ".aiff": ("audio", "audio/aiff"), ".aif": ("audio", "audio/aiff"),
-         ".mp3": ("audio", "audio/mpeg"), ".m4a": ("audio", "audio/mp4"),
-         ".gif": ("animation", "image/gif"), ".jpg": ("cover", "image/jpeg"),
-         ".png": ("cover", "image/png"), ".webp": ("cover", "image/webp")}
 
-
-def clean_name(title):
-    title = unicodedata.normalize("NFC", title)
-    title = re.sub(r'[<>:"/\\|?*#\x00-\x1f\x7f]', "_", title)
-    title = "".join(ch for ch in title if unicodedata.category(ch) not in ("Cf", "Cs")).strip(" .")
-    if RESERVED.fullmatch(title.split(".")[0].rstrip()):
-        title = "_" + title
-    return title or "拾影作品"
-
-
-def utf16_length(text):
-    return len(text.encode("utf-16-le")) // 2
-
-
-def candidate(folder, title, suffix, index):
-    tail = (f" ({index})" if index > 1 else "") + suffix
-    limit = min(240 - utf16_length(str(folder)) - 1, 220) - utf16_length(tail)
-    if limit < 8:
-        raise MediaError("DESTINATION")
-    while utf16_length(title) > limit:
-        title = title[:-1]
-    return folder / (title.rstrip(" .") + tail)
+MOVE_FALLBACK_ERRNOS = {errno.EXDEV, errno.EACCES, errno.EPERM, errno.EBUSY}
+MOVE_FALLBACK_WINERRORS = {5, 17, 32, 33}  # access, volume, sharing, and lock violations
 
 
 def commit(source, destination):
@@ -58,8 +24,25 @@ def commit(source, destination):
         os.link(source, destination)
 
 
+def can_copy_after_move_error(source, final, signature, error):
+    if (error.errno not in MOVE_FALLBACK_ERRNOS
+            and getattr(error, "winerror", None) not in MOVE_FALLBACK_WINERRORS):
+        return False
+    try:
+        if file_signature(source.stat(follow_symlinks=False)) != signature:
+            return False
+    except OSError:
+        return False
+    try:
+        return file_signature(final.stat(follow_symlinks=False))[:2] != signature[:2]
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def publish(repo, job, attempt, path, folder, title, ffprobe, expected_hash=None, *,
-            file_mime=None, original_extension=None):
+            file_mime=None, original_extension=None, consume=False, signature=None):
     source = Path(path).resolve(strict=True)
     folder = Path(folder).resolve()
     folder.mkdir(parents=True, exist_ok=True)
@@ -92,35 +75,51 @@ def publish(repo, job, attempt, path, folder, title, ffprobe, expected_hash=None
         elif info["video"] and suffix == ".ogg":
             kind, mime = "video", "video/ogg"
         duration = info["durationMs"]
-    sha = digest(source)
+    info = source.stat()
+    verified = consume and expected_hash and signature == file_signature(info)
+    sha = expected_hash if verified else digest(source)
     if expected_hash and expected_hash != sha:
         raise MediaError("DAMAGED")
-    size = source.stat().st_size
-    # Always stage a copy. The shared workspace and user originals stay intact.
+    size = info.st_size
+    move = consume and info.st_nlink == 1 and info.st_dev == folder.stat().st_dev
     stage = folder / (".shiying-" + uid() + ".pending")
-    with source.open("rb") as original, stage.open("xb") as pending:
-        shutil.copyfileobj(original, pending, 1024 * 1024)
-        pending.flush()
-        os.fsync(pending.fileno())
-    if stage.stat().st_size != size or digest(stage) != sha:
-        raise MediaError("DAMAGED")
-    title = clean_name(title)[:240]
+    staged = False
     index = 1
-    while True:
-        final = candidate(folder, title, suffix, index)
-        if final.exists():
-            index += 1
-            continue
-        intent = {"id": uid(), "kind": kind, "category": category, "path": str(final), "name": final.name, "mime": mime,
-                  "sizeBytes": size, "durationMs": duration, "sha256": sha, "createdAt": utc()}
-        if kind != "cover":
-            repo.checkpoint(job, attempt, {"publish": intent})
-        try:
-            commit(stage, final)
-        except FileExistsError:
-            index += 1
-            continue
-        repo.finish_publish(job, attempt, intent, media_complete=kind != "cover")
-        if os.name != "nt":
-            stage.unlink()
-        return intent
+    try:
+        while True:
+            final = candidate(folder, title, suffix, index)
+            if os.path.lexists(final):
+                index += 1
+                continue
+            if (move or not staged) and file_signature(source.stat()) != file_signature(info):
+                raise MediaError("DAMAGED")
+            if not move and not staged:
+                with source.open("rb") as original, stage.open("xb") as pending:
+                    staged = True
+                    shutil.copyfileobj(original, pending, 1024 * 1024)
+                    pending.flush()
+                    os.fsync(pending.fileno())
+                if stage.stat().st_size != size or digest(stage) != sha:
+                    raise MediaError("DAMAGED")
+            intent = {"id": uid(), "kind": kind, "category": category, "path": str(final), "name": final.name,
+                      "mime": mime, "sizeBytes": size, "durationMs": duration, "sha256": sha, "createdAt": utc()}
+            checkpoint = intent | {"fileSignature": file_signature((source if move else stage).stat())}
+            if kind != "cover":
+                repo.checkpoint(job, attempt, {"publish": checkpoint})
+            try:
+                commit(source if move else stage, final)
+            except FileExistsError:
+                index += 1
+                continue
+            except OSError as exc:
+                if move and can_copy_after_move_error(source, final, file_signature(info), exc):
+                    move = False
+                    continue
+                raise
+            repo.finish_publish(job, attempt, checkpoint, media_complete=kind != "cover")
+            if move and os.name != "nt":
+                source.unlink()
+            return intent
+    finally:
+        if staged:
+            stage.unlink(missing_ok=True)

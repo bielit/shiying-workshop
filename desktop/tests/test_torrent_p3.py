@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from concurrent.futures import Future
+from copy import deepcopy
 from pathlib import Path
 from threading import Thread
 from unittest.mock import patch
@@ -291,6 +292,24 @@ class TorrentP3UiTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.ctrl = StubController(self.root)
+
+    def test_library_skips_download_broadcasts_but_applies_collection_changes(self):
+        library = Library(self.ctrl, lambda *_: None, lambda *_: None)
+        self.addCleanup(library.deleteLater)
+        library.switch_category("torrent")
+        with patch.object(library, "render_rows", wraps=library.render_rows) as render:
+            for index in range(200):
+                self.ctrl.snapshot["torrentProgress"] = index
+                self.ctrl.snapshot["torrentCollections"] = deepcopy(self.ctrl.torrent_collections())
+                self.ctrl.changed.emit()
+            render.assert_not_called()
+            collections = deepcopy(self.ctrl.torrent_collections())
+            collections[0]["status"] = "missing"
+            self.ctrl.snapshot["torrentCollections"] = collections
+            self.ctrl.changed.emit()
+            render.assert_called_once()
+            library.search.setText("fixture-no-match")
+            self.assertEqual(render.call_count, 2)
 
     def test_waiting_diagnosis_reacts_to_live_counts_and_opens_torrent_settings(self):
         win = Window(self.ctrl)

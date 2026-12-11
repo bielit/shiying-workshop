@@ -346,7 +346,7 @@ class TorrentP1Tests(unittest.TestCase):
         (ffmpeg / "sentinel").write_bytes(b"keep")
         other = self.root / "extensions" / "torrent" / "other-version"
         other.mkdir()
-        library = self.root / "downloads" / "completed"
+        library = self.root / "直存" / "completed"
         library.write_bytes(b"keep")
         engine.execute("torrent_tools_uninstall", [])
         self.assertEqual(process.wait(timeout=2), 0)

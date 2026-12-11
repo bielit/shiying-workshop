@@ -24,7 +24,7 @@ $Dist = Join-Path $Local 'dist'
 $RuntimeBin = Join-Path $Desktop 'runtime\bin'
 $SourcePython = Join-Path $Desktop 'runtime\.venv\Scripts\python.exe'
 $Python = Join-Path $Venv 'Scripts\python.exe'
-$Name = '拾影工坊'
+$Name = '直存'
 $Launcher = '启动无界面引擎.cmd'
 $Flavors = if ($Flavor -eq 'both') { @('lite', 'full') } else { @($Flavor) }
 $Stage = Join-Path $Build ([guid]::NewGuid().ToString('N'))
@@ -166,7 +166,10 @@ try {
         '--add-data', "$(Join-Path $Desktop 'app\ui\theme_dark.qss');desktop/app/ui",
         '--add-data', "$icon;desktop/app/ui",
         '--collect-data', 'certifi', '--collect-data', 'tzdata')
-    foreach ($asset in @('index.html', 'admin.css', 'admin.js')) {
+    foreach ($asset in @('app_icon.png', 'tray_light.png', 'tray_dark.png')) {
+        $buildArgs += @('--add-data', "$(Join-Path $Desktop "app\ui\$asset");desktop/app/ui")
+    }
+    foreach ($asset in @('index.html', 'admin.css', 'admin.js', 'logo.png', 'favicon.png')) {
         $buildArgs += @('--add-data', "$(Join-Path $Desktop "app\web_admin\$asset");desktop/app/web_admin")
     }
     foreach ($contract in @('manifest.json', 'presets.v1.json', 'errors.zh-CN.json',
@@ -262,7 +265,7 @@ with ZipFile(archive, 'w', compression=ZIP_DEFLATED, compresslevel=9) as target:
         }
         Assert-Package $Output
         Assert-TorrentPackage $edition
-        $ArchiveName = "ShiyingWorkshop-v$Version-$edition.zip"
+        $ArchiveName = "Zhicun-v$Version-$edition.zip"
         $Archive = Join-Path $Dist $ArchiveName
         $ZipTemp = Join-Path $Dist (".$ArchiveName." + [guid]::NewGuid().ToString('N') + '.tmp')
         try {

@@ -142,7 +142,7 @@ fun LibraryScreen(model: WorkshopViewModel, local: List<LocalAsset>, settings: M
                     for ((caption, folder) in listOf("视频目录" to "Movies", "音频目录" to "Music", "图片目录" to "Pictures")) {
                         DropdownMenuItem(text = { Text(caption) }, onClick = {
                             showMediaFolders = false
-                            openDirectory(DirectoryTarget("$folder/拾影工坊"))
+                            openDirectory(DirectoryTarget("$folder/直存"))
                         })
                     }
                 }

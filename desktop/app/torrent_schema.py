@@ -1,5 +1,15 @@
 """SQLite v5 tables for the independent torrent queue and published collections."""
 
+DISPATCH_FILTER = """
+    (content_state IN ('metadata','queued','downloading') AND user_intent='run') OR
+    (content_state IN ('queued','publishing') AND user_intent!='cancel'
+        AND json_extract(policy_json,'$.verified')) OR
+    (content_state IN ('published','failed') AND user_intent='run' AND share_state IN ('none','seeding')
+        AND json_extract(policy_json,'$.verified') AND json_extract(policy_json,'$.seedMode')!='stop')
+"""
+DISPATCH_INDEX = f"""CREATE INDEX IF NOT EXISTS torrent_dispatch_pending
+    ON torrent_tasks(created_at,id) WHERE {DISPATCH_FILTER}"""
+
 TORRENT_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS torrent_tasks (
         id TEXT PRIMARY KEY,
@@ -17,6 +27,7 @@ TORRENT_SCHEMA = (
         sequential INTEGER NOT NULL DEFAULT 0,
         policy_json TEXT NOT NULL DEFAULT '{}',
         downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+        wanted_done INTEGER,
         uploaded_bytes INTEGER NOT NULL DEFAULT 0,
         selected_bytes INTEGER NOT NULL DEFAULT 0,
         total_bytes INTEGER NOT NULL DEFAULT 0,

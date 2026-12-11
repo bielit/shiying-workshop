@@ -28,11 +28,18 @@ from .torrent_policy import (MAX_METADATA, PUBLIC_TRACKERS, build_network_policy
                              parse_magnet, parse_torrent_bytes, refresh_public_trackers)
 from .torrent_publish import TorrentPublisher, check_space, checked_path, volume
 from .torrent_runtime import VERSION
+from .torrent_schema import DISPATCH_FILTER
 from .torrent_worker import MAX_REPLY, MAX_REQUEST, PROTOCOL_VERSION
 
 LOG = logging.getLogger(__name__)
 QUOTAS = {"metadata": 2, "download": 2, "publish": 1, "seed": 4}
 COUNT_FIELDS = ("metadata", "downloading", "publishing", "seeding")
+DISPATCH_FALLBACK_SECONDS = 30
+METADATA_TIMEOUT_SECONDS = 180
+DISPATCH_TASKS_SQL = f"""SELECT id, source_kind, title, destination, content_state, share_state, user_intent,
+    policy_json, error_code, generation, resume_gen, sequential, downloaded_bytes, uploaded_bytes,
+    seeding_seconds FROM torrent_tasks INDEXED BY torrent_dispatch_pending
+    WHERE {DISPATCH_FILTER} ORDER BY created_at,id"""
 RESUME_HEADER = struct.Struct(">8sQ32s")
 RESUME_MAGIC = b"SYRESUM1"
 RESUME_LIMIT = 64 * 1024**2
@@ -67,10 +74,13 @@ class TorrentManager:
         self.recovered = {}
         self._events = queue.SimpleQueue()
         self._wake, self._stopping = Event(), Event()
+        self._dispatch_requested = Event()
+        self._publish_finished = Event()
         self._dispatcher = self._publishing = None
         self._publish_id = None
         self._network = None
         self._active, self._live = {}, {}
+        self.view_revision = 0
         self._worker_retry = 0
 
     def ensure_worker(self, timeout=15):
@@ -94,7 +104,8 @@ class TorrentManager:
                 )
                 if self._job is not None:
                     self._job.add(self._proc)
-                reader = Thread(target=self._read_messages, args=(self._proc.stdout, self._messages, self._events),
+                reader = Thread(target=self._read_messages,
+                                args=(self._proc.stdout, self._messages, self._events, self._wake),
                                 name="torrent-worker-pipe", daemon=True)
                 reader.start()
                 self._reader = reader
@@ -109,7 +120,7 @@ class TorrentManager:
                 raise
 
     @staticmethod
-    def _read_messages(stream, messages, events):
+    def _read_messages(stream, messages, events, wake):
         try:
             while line := stream.readline(MAX_REPLY + 1):
                 if len(line) > MAX_REPLY:
@@ -119,12 +130,15 @@ class TorrentManager:
                         and message.get("v") == PROTOCOL_VERSION
                         and message.get("type") in ("metadata", "tick", "fault")):
                     events.put((message["type"], message["payload"], time.monotonic()))
+                    wake.set()
                 else:
                     messages.put(message)
         except (OSError, ValueError, RecursionError):
             pass
         finally:
             messages.put(None)
+            events.put(("worker_closed", None, time.monotonic()))
+            wake.set()
 
     def _receive(self, req_id, expected, timeout):
         try:
@@ -204,7 +218,17 @@ class TorrentManager:
             proc.stdin.close()
             proc.stdout.close()
         self._proc = self._job = self._reader = self._messages = self._ready = None
-        self._network = None
+        self._set_network(None)
+
+    def _set_network(self, config):
+        if self._network != config:
+            self._network = config
+            self.view_revision += 1
+
+    def _clear_live(self):
+        if self._live:
+            self._live.clear()
+            self.view_revision += 1
 
     def active_counts(self):
         row = self.repo.one("""SELECT
@@ -366,7 +390,11 @@ class TorrentManager:
             if self._dispatcher is None:
                 self._dispatcher = Thread(target=self._loop, name="torrent-dispatch", daemon=True)
                 self._dispatcher.start()
-            self._wake.set()
+            self._request_dispatch()
+
+    def _request_dispatch(self):
+        self._dispatch_requested.set()
+        self._wake.set()
 
     def _settings(self):
         with self.settings.lock:
@@ -496,7 +524,8 @@ class TorrentManager:
 
     def _reservations(self, exclude):
         reserved = {}
-        for row in self.repo.rows("""SELECT * FROM torrent_tasks WHERE id!=? AND selected_bytes>0
+        for row in self.repo.rows("""SELECT destination, selected_bytes, downloaded_bytes, policy_json
+                FROM torrent_tasks WHERE id!=? AND selected_bytes>0
                 AND content_state IN ('queued','downloading','publishing') AND user_intent!='cancel'""", (exclude,)):
             policy = self._policy(row)
             target = self.publisher.destination(row["destination"])
@@ -586,6 +615,7 @@ class TorrentManager:
                                  share_state="stopped_manual" if share == "seeding" else share)
                 self._drop(row)
                 if action == "delete":
+                    self._request_dispatch()
                     return {"id": task_id, "deleted": True}
             else:
                 raise ValueError("不支持的磁力任务操作")
@@ -630,6 +660,11 @@ class TorrentManager:
         remaining = None
         if policy.get("seedMode") == "moderate" and row["share_state"] in ("none", "seeding"):
             remaining = max(0, int(policy["seedMinutes"] * 60 - row["seeding_seconds"] + 0.999))
+        selected = row["selected_bytes"]
+        wanted = row.get("wanted_done")
+        if wanted is None:
+            wanted = live.get("wantedDone", row["downloaded_bytes"] or 0)
+        wanted = selected if policy.get("verified") else min(wanted, selected)
         return {"id": row["id"], "title": row["title"], "sourceKind": row["source_kind"],
                 "origin": row["origin"], "createdAt": row["created_at"], "selectedCount": selected_count,
                 "seedMode": policy.get("seedMode"), "canRetryMetadata": not policy.get("manifest"),
@@ -645,13 +680,16 @@ class TorrentManager:
                 "errorCode": row["error_code"], "errorMessage": row["error_message"],
                 "updatedAt": row["updated_at"],
                 "usingProxy": bool(network["proxy"]) if network is not None else None,
-                "wantedDone": live.get("wantedDone", row["selected_bytes"] if policy.get("verified") else 0),
-                "wantedTotal": live.get("wantedTotal", row["selected_bytes"]),
+                "wantedDone": wanted,
+                "wantedTotal": live.get("wantedTotal") or selected,
                 **{key: live.get(key, 0) for key in ("downloadRate", "uploadRate", "numPeers", "numSeeds",
                                                     "listPeers", "handshakedPeers", "workingTrackers", "dhtNodes")}}
 
     def jobs(self):
-        rows = self.repo.rows("""SELECT t.*, COALESCE(f.n,0) AS selected_count FROM torrent_tasks t
+        rows = self.repo.rows("""SELECT t.id,t.title,t.source_kind,t.origin,t.created_at,t.policy_json,
+            t.content_state,t.share_state,t.user_intent,t.destination,t.infohash_v1,t.infohash_v2,
+            t.selected_bytes,t.total_bytes,t.downloaded_bytes,t.wanted_done,t.uploaded_bytes,t.seeding_seconds,
+            t.error_code,t.error_message,t.updated_at,COALESCE(f.n,0) AS selected_count FROM torrent_tasks t
             LEFT JOIN (SELECT task_id, count(*) AS n FROM torrent_files WHERE selected=1 GROUP BY task_id) f
             ON f.task_id=t.id ORDER BY t.created_at,t.id""")
         return [self._view(row, row["selected_count"]) for row in rows]
@@ -660,18 +698,18 @@ class TorrentManager:
         with self.state_lock:
             if self._active:
                 self._reset_worker(checkpoint=True)
-            self._wake.set()
+            self._request_dispatch()
 
     def _reset_worker(self, *, checkpoint=False):
         if checkpoint and self._proc is not None and self._proc.poll() is None:
             self._pause_all()
             for task_id, active in tuple(self._active.items()):
                 if active["phase"] != "metadata":
-                    row = self.repo.one("SELECT * FROM torrent_tasks WHERE id=?", (task_id,))
+                    row = self.repo.one("SELECT id,generation FROM torrent_tasks WHERE id=?", (task_id,))
                     if row:
                         self._checkpoint(row)
         self._active.clear()
-        self._live.clear()
+        self._clear_live()
         self.stop_worker()
 
     def _pause_all(self):
@@ -684,7 +722,9 @@ class TorrentManager:
     def _checkpoint(self, row):
         try:
             payload = self.call("save_resume", self._rpc(row))
-            current = self._task(row["id"])
+            current = self.repo.one("SELECT resume_gen FROM torrent_tasks WHERE id=?", (row["id"],))
+            if current is None:
+                return None
             path = self.save_resume(row["id"], current["resume_gen"] + 1,
                                     base64.b64decode(payload["resume"], validate=True))
             self.recovered[row["id"]] = current["resume_gen"] + 1
@@ -705,7 +745,8 @@ class TorrentManager:
     def _drop(self, row, *, checkpoint=False, command="remove"):
         task_id = row["id"]
         active = self._active.pop(task_id, None)
-        self._live.pop(task_id, None)
+        if self._live.pop(task_id, None) is not None:
+            self.view_revision += 1
         if active is None or self._proc is None or self._proc.poll() is not None:
             return
         try:
@@ -725,7 +766,7 @@ class TorrentManager:
         if not manual:
             self._update(row["id"], share_state=share)
 
-    def _accept_metadata(self, row, metadata):
+    def _accept_metadata(self, row, metadata, *, source=None):
         task_id = row["id"]
         policy = self._policy(row)
         if not metadata["files"]:
@@ -733,7 +774,8 @@ class TorrentManager:
         policy |= {"manifest": True, "private": metadata["isPrivate"], "multi": metadata["isMultiFile"],
                    "pad": [f["index"] for f in metadata["files"] if f["pad"]],
                    "pieceLength": metadata["pieceLength"]}
-        source = self._source(row)
+        if source is None:
+            source = self._source(row)
         if "torrent" in metadata:
             source["torrent"] = metadata["torrent"]
             source.pop("uri", None)
@@ -752,7 +794,7 @@ class TorrentManager:
         task_id = row["id"]
         try:
             self._private(task_id, create=True)
-            source = self._source(row)
+            source = self._source(self.repo.one("SELECT source_ref FROM torrent_tasks WHERE id=?", (task_id,)))
         except (OSError, ValueError, MediaError) as exc:
             code, message = self._error(exc)
             if phase == "seed":
@@ -784,7 +826,7 @@ class TorrentManager:
             if phase == "metadata":
                 metadata = self.call("add_metadata", payload)
                 if metadata:
-                    self._accept_metadata(row, metadata)
+                    self._accept_metadata(row, metadata, source=source)
             else:
                 try:
                     self.call("restore_handle", payload)
@@ -796,7 +838,7 @@ class TorrentManager:
                     payload["resume"] = None
                     self.call("restore_handle", payload)
                 if phase == "download":
-                    self._checkpoint(self._task(task_id))
+                    self._checkpoint(row)
         except (OSError, RuntimeError, ValueError, Conflict, MediaError, sqlite3.IntegrityError) as exc:
             self._drop(row)
             code, message = self._error(exc)
@@ -829,7 +871,7 @@ class TorrentManager:
                      share_state="seeding" if seed else limit or "none")
         if seed:
             active["phase"] = "seed"
-            self._checkpoint(self._task(task_id))
+            self._checkpoint(row)
         else:
             self._drop(row, checkpoint=True, command="stop_seed")
 
@@ -837,14 +879,19 @@ class TorrentManager:
         task_id = event["taskId"]
         active = self._active.get(task_id)
         if active is None or active["generation"] != event["generation"]:
-            return
-        row = self._task(task_id)
-        self._live[task_id] = event
+            return False
+        row = self.repo.one("""SELECT id,generation,error_code,downloaded_bytes,wanted_done,uploaded_bytes,
+            seeding_seconds,user_intent,selected_bytes,policy_json FROM torrent_tasks WHERE id=?""", (task_id,))
+        if row is None:
+            return False
+        if self._live.get(task_id) != event:
+            self._live[task_id] = event
+            self.view_revision += 1
         if event["proxyError"]:
             active.pop("seedAt", None)
             if row["error_code"] != "PROXY":
                 self._update(task_id, error_code="PROXY", error_message="磁力代理不可用，传输已暂停，禁止回退直连")
-            return
+            return False
         changes = {}
         if row["error_code"] == "PROXY":
             changes |= {"error_code": None, "error_message": None}
@@ -854,6 +901,13 @@ class TorrentManager:
                        active["baseUpload"] + event["sessionUpload"])
         if downloaded != row["downloaded_bytes"]:
             changes["downloaded_bytes"] = downloaded
+        if row["selected_bytes"] and event["wantedTotal"]:
+            wanted = min(event["wantedDone"], row["selected_bytes"])
+            # Resume checks can report zero before the verified pieces load.
+            if row["wanted_done"] is not None:
+                wanted = max(wanted, row["wanted_done"])
+            if wanted != row["wanted_done"]:
+                changes["wanted_done"] = wanted
         if uploaded != row["uploaded_bytes"]:
             changes["uploaded_bytes"] = uploaded
         seconds = row["seeding_seconds"]
@@ -869,27 +923,38 @@ class TorrentManager:
             active.pop("seedAt", None)
         if changes:
             self._update(task_id, **changes)
+        dispatch = False
         if active["phase"] == "download" and event["selectedFinished"] and row["user_intent"] == "run":
             self._complete(row, active, uploaded, downloaded)
+            dispatch = True
         elif active["phase"] == "seed":
             limit = self._seed_limit(self._policy(row), uploaded, downloaded, seconds)
             if limit:
                 self._halt_seed(row, limit)
+                dispatch = True
         if task_id in self._active and active["phase"] != "metadata" and received - active["checkpoint"] >= 45:
-            self._checkpoint(self._task(task_id))
+            self._checkpoint(row)
             active["checkpoint"] = time.monotonic()
+        return dispatch
 
     def _consume_events(self):
+        dispatch = False
         while not self._events.empty():
             kind, payload, received = self._events.get_nowait()
             if kind == "tick":
                 for event in payload["tasks"]:
-                    self._update_tick(event, received)
+                    dispatch = self._update_tick(event, received) or dispatch
+                continue
+            if kind == "worker_closed":
+                if self._proc is not None:
+                    self._reset_worker()
+                    dispatch = True
                 continue
             active = self._active.get(payload["taskId"])
             if not active or active["generation"] != payload["generation"]:
                 continue
             row = self._task(payload["taskId"])
+            dispatch = True
             if kind == "fault":
                 self._update(row["id"], content_state="failed", share_state="none",
                              error_code=payload["code"], error_message=payload["message"])
@@ -901,6 +966,7 @@ class TorrentManager:
                 self._update(row["id"], content_state="failed", error_code="INVALID_METADATA",
                              error_message="磁力元数据冲突或未通过安全校验")
                 self._drop(row)
+        return dispatch
 
     def _run_publish(self, row, policy, reserved):
         task_id = row["id"]
@@ -911,10 +977,11 @@ class TorrentManager:
             code, message = self._error(exc)
             self._update(task_id, content_state="failed", error_code=code, error_message=message)
         finally:
-            self._wake.set()
+            self._publish_finished.set()
+            self._request_dispatch()
 
     def _dispatch_publish(self, rows):
-        if self._publishing is not None and self._publishing.is_alive():
+        if self._publish_id is not None:
             return
         for row in rows:
             if row["content_state"] not in ("queued", "publishing") or row["user_intent"] == "cancel":
@@ -962,14 +1029,16 @@ class TorrentManager:
     def _dispatch(self):
         if self._proc is None or self._proc.poll() is not None:
             self._active.clear()
-            self._live.clear()
-            self._network = None
-        self._consume_events()
-        rows = self.repo.rows("""SELECT * FROM torrent_tasks WHERE content_state NOT IN ('awaiting_selection','cancelled')
-                               ORDER BY created_at,id""")
+            self._clear_live()
+            self._set_network(None)
+        if self._publish_finished.is_set():
+            self._publish_id = None
+            self._publish_finished.clear()
+        rows = self.repo.rows(DISPATCH_TASKS_SQL)
         self._dispatch_publish(rows)
         if time.monotonic() < self._worker_retry:
             return
+        self._worker_retry = 0
         settings = self._settings()
         network_error = None
         try:
@@ -987,7 +1056,7 @@ class TorrentManager:
             if self._network is None:
                 try:
                     self.call("configure", config)
-                    self._network = config
+                    self._set_network(config)
                 except (RuntimeError, OSError) as exc:
                     self._worker_retry = time.monotonic() + 3
                     code = "TOOLS_MISSING" if not (self.root / "extensions" / "torrent" / VERSION).is_dir() else "SESSION_ERROR"
@@ -999,13 +1068,15 @@ class TorrentManager:
                 break
         for row in rows:
             active = self._active.get(row["id"])
-            if active and active["phase"] == "metadata" and time.monotonic() - active["started"] > 180:
+            if (active and active["phase"] == "metadata"
+                    and time.monotonic() - active["started"] >= METADATA_TIMEOUT_SECONDS):
                 if self._live.get(row["id"], {}).get("proxyError"):
                     active["started"] = time.monotonic()
                     continue
                 self._update(row["id"], content_state="failed", error_code="METADATA_TIMEOUT",
                              error_message="获取磁力清单超时，请检查 Tracker、代理和可用节点")
-                self._drop(self._task(row["id"]))
+                self._drop(row)
+                self._request_dispatch()
 
     def _loop(self):
         with self.state_lock:
@@ -1015,14 +1086,26 @@ class TorrentManager:
                 except (OSError, MediaError, ValueError, KeyError) as exc:
                     code, message = self._error(exc)
                     self._update(row["task_id"], content_state="failed", error_code=code, error_message=message)
+        next_scan = time.monotonic()
         while not self._stopping.is_set():
+            self._wake.clear()
             try:
                 with self.state_lock:
-                    self._dispatch()
+                    events_changed_queue = self._consume_events()
+                    if (events_changed_queue or self._dispatch_requested.is_set()
+                            or time.monotonic() >= next_scan):
+                        self._dispatch_requested.clear()
+                        self._dispatch()
+                        now = time.monotonic()
+                        next_scan = min(now + DISPATCH_FALLBACK_SECONDS, self._worker_retry or float("inf"))
+                        if now >= self._worker_retry:
+                            for active in self._active.values():
+                                if active["phase"] == "metadata":
+                                    next_scan = min(next_scan, active["started"] + METADATA_TIMEOUT_SECONDS)
             except Exception as exc:
                 LOG.warning("磁力调度未完成（%s）", type(exc).__name__)
-            self._wake.wait(0.25)
-            self._wake.clear()
+                next_scan = time.monotonic() + DISPATCH_FALLBACK_SECONDS
+            self._wake.wait(max(0, next_scan - time.monotonic()))
 
     def close(self):
         self._stopping.set()

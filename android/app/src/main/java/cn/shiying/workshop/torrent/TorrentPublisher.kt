@@ -13,6 +13,10 @@ import android.util.AtomicFile
 import android.webkit.MimeTypeMap
 import cn.shiying.workshop.DEFAULT_FILE_FOLDER
 import cn.shiying.workshop.DownloadDestination
+import cn.shiying.workshop.data.PublishChildren
+import cn.shiying.workshop.data.PublishDocument
+import cn.shiying.workshop.data.PublishTree
+import cn.shiying.workshop.data.publishChecksum
 import cn.shiying.workshop.filenameExtension
 import cn.shiying.workshop.isUuid
 import cn.shiying.workshop.newId
@@ -21,11 +25,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.io.File
-import java.io.InputStream
-import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.security.MessageDigest
 
 internal class TorrentDisk(context: Context) {
     private val baseDir = context.noBackupFilesDir
@@ -85,7 +86,9 @@ internal class TorrentPublisher(
     private val owner = context.packageName
 
     fun reconcile(taskId: String) {
-        val journal = AtomicFile(File(disk.taskDir(taskId), "publish.json"))
+        val taskDir = disk.taskDir(taskId)
+        val journal = AtomicFile(File(taskDir, "publish.json"))
+        val documents = File(taskDir, "publish-documents.txt")
         val record = try {
             JSONObject(journal.openRead().use { String(it.readBounded(16 * 1024), Charsets.UTF_8) })
         } catch (_: java.io.FileNotFoundException) {
@@ -95,9 +98,10 @@ internal class TorrentPublisher(
         if (!committed) {
             val tree = record.optString("tree")
             if (tree.isEmpty()) rollbackMedia(record.getString("folder"))
-            else rollbackTree(record, Uri.parse(tree))
+            else if (record.optInt("ownershipVersion") == 1) rollbackTree(record, Uri.parse(tree), documents)
         }
         journal.delete()
+        documents.delete()
     }
 
     suspend fun publish(task: TorrentTask, manifest: List<TorrentFileEntry>,
@@ -162,57 +166,71 @@ internal class TorrentPublisher(
 
     private suspend fun publishTree(task: TorrentTask, destination: DownloadDestination, payload: File,
         files: List<TorrentFileEntry>, label: String, journal: File): Pair<TorrentCollection, List<TorrentAssetFile>> {
-        val tree = Uri.parse(destination.path)
-        require(DocumentsContract.isTreeUri(tree) && resolver.persistedUriPermissions.any {
-            it.uri == tree && it.isReadPermission && it.isWritePermission
-        }) { "保存目录的授权已失效，请重新选择目录。" }
-        val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-        val parent = folderParts(destination.subfolder).fold(root) { directory, name ->
-            child(tree, directory, name, directory = true) ?: create(directory, Document.MIME_TYPE_DIR, name)
-        }
-        val stageName = ".shiying-${task.id}"
-        val record = JSONObject().put("tree", tree.toString()).put("parent", parent.toString())
-            .put("stageName", stageName).put("finalName", label)
-        require(child(tree, parent, label, directory = true) == null && child(tree, parent, stageName, directory = true) == null) {
-            "保存目录已有同名合集。"
-        }
-        disk.write(journal, record.toString().toByteArray())
-        val stage = create(parent, Document.MIME_TYPE_DIR, stageName)
+        val tree = PublishTree(resolver, Uri.parse(destination.path))
+        val parent = checkNotNull(tree.parent(folderParts(destination.subfolder), create = true))
+        val siblings = tree.children(parent)
+        require(!siblings.containsName(label)) { "保存目录已有同名合集。" }
+        val stageName = ".shiying-${newId()}"
+        val record = JSONObject().put("tree", tree.tree.toString()).put("parent", parent.toString())
+            .put("stageName", stageName).put("finalName", label).put("ownershipVersion", 1)
+        val stage = tree.create(parent, siblings, Document.MIME_TYPE_DIR, stageName).uri
         record.put("stage", stage.toString())
         disk.write(journal, record.toString().toByteArray())
-        require(displayName(stage) == stageName) { "保存位置不支持发布暂存目录。" }
         val directories = mutableMapOf(emptyList<String>() to stage)
-        val staged = files.map { file ->
-            currentCoroutineContext().ensureActive()
-            val path = publishParts(task, file)
-            var directory = stage
-            for (index in 1 until path.size) {
-                val prefix = path.take(index)
-                directory = directories.getOrPut(prefix) {
-                    create(directory, Document.MIME_TYPE_DIR, prefix.last()).also {
-                        require(displayName(it) == prefix.last()) { "保存位置改写了目录名称。" }
+        val beforeRename = mutableMapOf<Uri, PublishChildren>()
+        val filesByIndex = files.associateBy { it.fileIndex }
+        val staged = File(journal.parentFile, "publish-documents.txt").bufferedWriter().use { owned ->
+            fun create(directory: Uri, mime: String, name: String): Uri {
+                val children = beforeRename.getOrPut(directory) { tree.children(directory) }
+                val document = tree.create(directory, children, mime, name)
+                owned.appendLine(document.ownershipKey(directory.toString()))
+                return document.uri
+            }
+            files.map { file ->
+                currentCoroutineContext().ensureActive()
+                val path = publishParts(task, file)
+                var directory = stage
+                for (index in 1 until path.size) {
+                    val prefix = path.take(index)
+                    directory = directories.getOrPut(prefix) {
+                        create(directory, Document.MIME_TYPE_DIR, prefix.last())
                     }
                 }
+                val mime = mime(path.last())
+                val uri = create(directory, mime, path.last())
+                asset(task, file, uri, mime, copyHash(source(payload, file), uri, file.sizeBytes))
             }
-            val mime = mime(path.last())
-            val uri = create(directory, mime, path.last())
-            val actualName = displayName(uri)
-            require(actualName == path.last()) { "保存位置改写了文件名称。" }
-            asset(task, file, uri, mime, copyAndVerify(source(payload, file), uri, file.sizeBytes))
         }
         currentCoroutineContext().ensureActive()
+        val atCommit = tree.children(parent)
+        check(atCommit.owned(stage.toString(), stageName, directory = true) != null) { "暂存目录已变化。" }
+        check(!atCommit.containsName(label)) { "保存目录已有同名合集。" }
         val final = requireNotNull(DocumentsContract.renameDocument(resolver, stage, label)) { "无法发布合集目录。" }
+        check(final == stage || !atCommit.containsIdentity(final.toString())) { "系统文件夹返回了已存在的目录。" }
         record.put("final", final.toString())
         disk.write(journal, record.toString().toByteArray())
-        require(displayName(final) == label) { "保存位置改写了合集名称。" }
+        check(tree.children(parent).owned(final.toString(), label, directory = true) != null) {
+            "保存位置改写了合集名称。"
+        }
+        val finalChildren = mutableMapOf<Uri, PublishChildren>()
+        val finalDirs = mutableMapOf(emptyList<String>() to final)
         val published = staged.map { asset ->
-            val entry = files.first { it.fileIndex == asset.fileIndex }
-            val relative = publishParts(task, entry)
-            val directory = relative.dropLast(1).fold(final) { base, name ->
-                checkNotNull(child(tree, base, name, directory = true))
+            currentCoroutineContext().ensureActive()
+            val relative = publishParts(task, filesByIndex.getValue(asset.fileIndex))
+            var directory = final
+            for (index in 1 until relative.size) {
+                val prefix = relative.take(index)
+                directory = finalDirs.getOrPut(prefix) {
+                    val children = finalChildren.getOrPut(directory) { tree.children(directory) }
+                    relocatedDocument(tree.tree, children, stage, final, directories.getValue(prefix),
+                        prefix.last(), directory = true).uri
+                }
             }
-            val current = checkNotNull(child(tree, directory, relative.last(), directory = false))
-            asset.copy(uri = current.toString())
+            val children = finalChildren.getOrPut(directory) { tree.children(directory) }
+            val current = relocatedDocument(tree.tree, children, stage, final, Uri.parse(asset.uri),
+                relative.last(), directory = false)
+            verifyHash(current.uri, asset.sizeBytes, asset.sha256)
+            asset.copy(uri = current.identity)
         }
         val display = (listOf(destination.display) + folderParts(destination.subfolder) + label).joinToString("/")
         return collection(task, display, final.toString(), published) to published
@@ -233,69 +251,73 @@ internal class TorrentPublisher(
     }
 
     private suspend fun copyAndVerify(file: File, target: Uri, expected: Long): String {
+        val sha = copyHash(file, target, expected)
+        verifyHash(target, expected, sha)
+        return sha
+    }
+
+    private suspend fun copyHash(file: File, target: Uri, expected: Long): String {
+        val coroutine = currentCoroutineContext()
         val input = if (expected == 0L && !file.exists()) ByteArray(0).inputStream() else file.inputStream()
-        val written = input.use { source ->
-            requireNotNull(resolver.openOutputStream(target, "w")).use { digest(source, it, expected) }
-        }
-        val verified = requireNotNull(resolver.openInputStream(target)).use { digest(it, null, expected) }
-        check(written == verified) { "文件写入后校验失败。" }
-        return verified
-    }
-
-    private suspend fun digest(input: InputStream, sink: OutputStream?, expected: Long): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(128 * 1024)
-        var count = 0L
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val read = input.read(buffer)
-            if (read < 0) break
-            check(read <= expected - count) { "文件长度与清单不一致。" }
-            sink?.write(buffer, 0, read)
-            digest.update(buffer, 0, read)
-            count += read
-        }
-        check(count == expected) { "文件长度与清单不一致。" }
-        return digest.digest().hex()
-    }
-
-    private fun child(tree: Uri, parent: Uri, name: String, directory: Boolean): Uri? {
-        val id = DocumentsContract.getDocumentId(parent)
-        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
-        val projection = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
-        return checkNotNull(resolver.query(children, projection, null, null, null)).use { cursor ->
-            while (cursor.moveToNext()) {
-                if (cursor.getString(1) == name && (cursor.getString(2) == Document.MIME_TYPE_DIR) == directory) {
-                    return@use DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(0))
+        return input.use { source ->
+            requireNotNull(resolver.openOutputStream(target, "w")).use { sink ->
+                publishChecksum(source, coroutine::ensureActive, expected) { buffer, size ->
+                    sink.write(buffer, 0, size)
                 }
             }
-            null
-        }
+        }.second
     }
 
-    private fun create(parent: Uri, mime: String, name: String): Uri =
-        requireNotNull(DocumentsContract.createDocument(resolver, parent, mime, name)) { "保存位置无法创建文件或目录。" }
-
-    private fun displayName(uri: Uri): String =
-        checkNotNull(resolver.query(uri, arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null)).use {
-            check(it.moveToFirst())
-            it.getString(0)
+    private suspend fun verifyHash(target: Uri, expected: Long, sha: String) {
+        val coroutine = currentCoroutineContext()
+        val verified = requireNotNull(resolver.openInputStream(target)).use {
+            publishChecksum(it, coroutine::ensureActive, expected)
         }
+        check(verified.second == sha) { "文件写入后校验失败。" }
+    }
 
-    private fun rollbackTree(record: JSONObject, tree: Uri) {
-        val parent = Uri.parse(record.getString("parent"))
-        val names = listOf(record.getString("finalName"), record.getString("stageName"))
-        val found = names.mapNotNull { child(tree, parent, it, directory = true) }
-        val saved = listOf("final", "stage").mapNotNull { key ->
-            record.optString(key).takeIf(String::isNotEmpty)?.let(Uri::parse)
-        }
-        for (uri in (found + saved).distinct()) {
-            try {
-                check(DocumentsContract.deleteDocument(resolver, uri))
-            } catch (_: java.io.FileNotFoundException) {
-                // A successful directory rename may have invalidated its old document ID.
+    private fun relocatedDocument(tree: Uri, children: PublishChildren, stage: Uri, final: Uri,
+        prior: Uri, name: String, directory: Boolean): PublishDocument {
+        children.owned(prior.toString(), name, directory)?.let { return it }
+        // ExternalStorageProvider derives document IDs from paths. Its directory rename rebases
+        // descendant IDs under the returned root. Opaque IDs must continue to match exactly.
+        val movedId = if (stage != final && tree.authority == "com.android.externalstorage.documents") {
+            val oldRoot = DocumentsContract.getDocumentId(stage) + "/"
+            DocumentsContract.getDocumentId(prior).takeIf { it.startsWith(oldRoot) }?.let {
+                DocumentsContract.getDocumentId(final) + "/" + it.removePrefix(oldRoot)
             }
+        } else null
+        val moved = movedId?.let { DocumentsContract.buildDocumentUriUsingTree(tree, it).toString() }
+        return checkNotNull(children.owned(moved, name, directory)) { "发布后无法验证文件或目录身份。" }
+    }
+
+    private fun rollbackTree(record: JSONObject, selectedTree: Uri, documents: File) {
+        val tree = PublishTree(resolver, selectedTree)
+        val parent = Uri.parse(record.getString("parent"))
+        val siblings = tree.children(parent)
+        val final = record.optString("final").takeIf(String::isNotEmpty)
+        val ownedRoot = if (final != null) {
+            siblings.owned(final, record.getString("finalName"), directory = true)
+        } else {
+            siblings.owned(record.optString("stage"), record.getString("stageName"), directory = true)
+        } ?: return
+        if (!tree.hasStableIdentity(ownedRoot.uri)) return
+        val owned = mutableSetOf<String>()
+        if (documents.isFile) documents.useLines { lines ->
+            lines.filter { it.length == 64 }.forEach(owned::add)
         }
+        fun deleteOwned(document: PublishDocument) {
+            val uri = document.uri
+            if (!tree.hasStableIdentity(uri)) return
+            if (document.directory) {
+                val children = tree.children(uri)
+                children.journaled(document.identity, owned).forEach(::deleteOwned)
+                // SAF providers may delete trees recursively, with no atomic empty-directory operation.
+                return
+            }
+            check(DocumentsContract.deleteDocument(resolver, uri))
+        }
+        deleteOwned(ownedRoot)
     }
 
     private fun rollbackMedia(folder: String) {

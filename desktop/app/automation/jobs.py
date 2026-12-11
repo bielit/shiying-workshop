@@ -8,9 +8,9 @@ from threading import Condition
 
 from shared.engine.contracts import ERRORS
 from shared.engine.errors import MediaError, redact_diagnostic
+from shared.engine.filenames import clean_name
 from shared.engine.policy import X_HOSTS, parts
 
-from ..publish import clean_name
 from ..repository import ACTIVE, READY, Conflict, dump, preview_snapshot, uid, utc
 from ..worker_host import fetch_cover
 from . import rules
@@ -314,7 +314,12 @@ class AutoJobs:
         expires = now + self.settings.automation()["ttlMinutes"] * 60
         with self.repo.lock:
             current = self.repo.job(job)
-            if current["state"] != "probing" or current["attempt"] != row["attempt"]:
+            if current["attempt"] != row["attempt"]:
+                return
+            if current["state"] in ("cancelling", "pausing"):
+                self.stopped(row, "cancelled" if current["state"] == "cancelling" else "paused")
+                return
+            if current["state"] != "probing":
                 return
             with self.repo.write() as db:
                 db.execute("UPDATE auto_runs SET preview_json=?,expires_at=? WHERE id=?",

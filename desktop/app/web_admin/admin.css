@@ -127,16 +127,7 @@ a { color: var(--accent-text); text-underline-offset: .2em; }
 }
 .brand, .masthead-actions, .actions { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; }
 .brand { gap: .65rem; font-weight: 750; }
-.brand-mark {
-  width: 1.45rem;
-  height: 1.45rem;
-  border: 1px solid var(--accent);
-  border-radius: 6px;
-  background: var(--accent-soft);
-  display: grid;
-  place-items: center;
-}
-.brand-mark::after { content: ""; width: .45rem; height: .45rem; border: solid var(--accent-text); border-width: 0 2px 2px 0; transform: translateY(-.1rem) rotate(45deg); }
+.brand-mark { width: 2rem; height: 2rem; object-fit: contain; }
 .footer {
   padding: .7rem clamp(.8rem, 3vw, 2rem);
   color: var(--muted);

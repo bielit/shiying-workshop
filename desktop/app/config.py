@@ -6,7 +6,8 @@ from pathlib import Path
 from threading import RLock
 from urllib.parse import urlsplit
 
-from shared.engine.download import FILE_GROUPS, file_extension
+from shared.engine.download import file_extension
+from shared.engine.file_types import FILE_GROUPS
 from shared.engine.runtime_paths import APP_DIR, BUNDLE_DIR, FROZEN, SOURCE_ROOT
 
 from .automation.rules import settings_values
@@ -14,6 +15,7 @@ from .repository import Conflict
 
 DESKTOP = APP_DIR
 ROOT = APP_DIR if FROZEN else SOURCE_ROOT
+DEFAULT_DOWNLOAD_FOLDER = "直存"
 TORRENT_DEFAULTS = {
     "torrentSeedMode": "moderate", "torrentShareRatio": 1.0, "torrentSeedMinutes": 30,
     "torrentUploadLimitKbps": 1500, "torrentDownloadLimitKbps": 0, "torrentPort": 0,
@@ -137,11 +139,20 @@ def __getattr__(name):
 
 
 def windows_dark_theme():
+    return _windows_dark_theme("AppsUseLightTheme")
+
+
+def windows_dark_taskbar():
+    return _windows_dark_theme("SystemUsesLightTheme")
+
+
+def _windows_dark_theme(value_name):
     try:
         import winreg
         path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
-            return winreg.QueryValueEx(key, "AppsUseLightTheme")[0] == 0
+            value, kind = winreg.QueryValueEx(key, value_name)
+            return value == 0 if kind == winreg.REG_DWORD and value in (0, 1) else None
     except (ImportError, OSError):
         return None
 
@@ -183,7 +194,7 @@ class Settings(SettingValues):
         self.path = path = Path(path) if path is not None else data_dir() / "settings.json"
         self.lock = RLock()
         self.data = deepcopy(DEFAULTS)
-        self.data["destination"] = str(path.parent / "downloads")
+        self.data["destination"] = str(path.parent / DEFAULT_DOWNLOAD_FOLDER)
         persisted = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
         self.data.update(persisted)
         self.data.update(torrent_settings(persisted, persisted=True))
@@ -240,5 +251,5 @@ def relative_folder(value):
 def prepare_data(root=None):
     root = data_dir(root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for name in ("secrets", "work", "covers", "logs", "downloads"):
+    for name in ("secrets", "work", "covers", "logs", DEFAULT_DOWNLOAD_FOLDER):
         (root / name).mkdir(exist_ok=True, mode=0o700)

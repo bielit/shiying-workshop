@@ -4,7 +4,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 7) {
+class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 8) {
     init { setWriteAheadLoggingEnabled(true) }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -25,7 +25,8 @@ class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 
             id TEXT PRIMARY KEY, owner TEXT NOT NULL, uri TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
             mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, duration INTEGER,
             pending INTEGER NOT NULL, created INTEGER NOT NULL,
-            category TEXT NOT NULL DEFAULT 'media', source_url TEXT, display_folder TEXT, folder_uri TEXT, UNIQUE(owner))""")
+            category TEXT NOT NULL DEFAULT 'media', source_url TEXT, display_folder TEXT, folder_uri TEXT,
+            tree_stage_name TEXT, UNIQUE(owner))""")
         db.execSQL("CREATE TABLE settings(name TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execSQL("""CREATE TABLE submissions(id TEXT PRIMARY KEY, device TEXT NOT NULL,
             batch_id TEXT, fingerprint TEXT NOT NULL, created INTEGER NOT NULL)""")
@@ -36,7 +37,7 @@ class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        require(oldVersion in 1..6 && newVersion in 2..7 && oldVersion < newVersion)
+        require(oldVersion in 1..7 && newVersion in 2..8 && oldVersion < newVersion)
         if (oldVersion < 2) createDiagnosticTable(db)
         if (oldVersion < 3 && newVersion >= 3) createHistoryTable(db)
         if (oldVersion < 4 && newVersion >= 4) {
@@ -47,6 +48,7 @@ class TaskDb(context: Context) : SQLiteOpenHelper(context, "workshop.db", null, 
         if (oldVersion < 5 && newVersion >= 5) db.execSQL("ALTER TABLE assets ADD COLUMN folder_uri TEXT")
         if (oldVersion < 6 && newVersion >= 6) addHistoryOutcomes(db)
         if (oldVersion < 7 && newVersion >= 7) createTorrentTables(db)
+        if (oldVersion < 8 && newVersion >= 8) db.execSQL("ALTER TABLE assets ADD COLUMN tree_stage_name TEXT")
     }
 
     private fun createTorrentTables(db: SQLiteDatabase) {

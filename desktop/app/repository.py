@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 import time
 import uuid
@@ -10,15 +11,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 
-from shared.engine.download import digest
+from shared.engine.download import digest, file_signature
 
 from .automation import SCHEMA
-from .torrent_schema import TORRENT_SCHEMA
+from .torrent_schema import DISPATCH_INDEX, TORRENT_SCHEMA
 
 ACTIVE = ("probing", "downloading", "converting", "publishing", "pausing", "cancelling", "waiting_convert")
 READY = ("queued", "retry_wait")
 HISTORY_LIMIT = 20
 SOURCE = "CASE WHEN a.id IS NOT NULL THEN 'automation' WHEN b.device IS NOT NULL THEN 'lan' ELSE 'desktop' END"
+JOB_ROWS = f"""SELECT j.*,s.batch,s.kind,s.reference,s.label,b.device,{SOURCE} AS origin
+    FROM jobs j JOIN sources s ON s.id=j.source JOIN batches b ON b.id=s.batch
+    LEFT JOIN auto_runs a ON a.batch_id=b.id"""
 FINISHED = ("completed", "cancelled", "failed")
 PREVIEW_OPERATIONS = ("probe_url", "probe_file", "probe_local")
 PARSE_OPERATIONS = (*PREVIEW_OPERATIONS, "test_connection")
@@ -67,7 +71,7 @@ class Repository:
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, 1, 2, 3, 4, 5):
             self.db.close()
-            raise ValueError("任务记录版本不兼容，请更新拾影工坊")
+            raise ValueError("任务记录版本不兼容，请更新直存")
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
             if version < 3:
@@ -77,7 +81,18 @@ class Repository:
             if version < 5:
                 self._migrate_torrent(Path(path))
             with self.write() as db:
+                db.execute("BEGIN IMMEDIATE")
                 db.execute("CREATE TABLE IF NOT EXISTS home_outcome (slot INTEGER PRIMARY KEY, job TEXT NOT NULL)")
+                db.execute("""CREATE TABLE IF NOT EXISTS asset_fingerprints (
+                    id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE, signature TEXT NOT NULL)""")
+                if not any(row["name"] == "last_failure_at" for row in db.execute("PRAGMA table_info(auto_login_limits)")):
+                    db.execute("ALTER TABLE auto_login_limits ADD COLUMN last_failure_at REAL NOT NULL DEFAULT 0")
+                    db.execute("UPDATE auto_login_limits SET last_failure_at=? WHERE locked_until=0", (time.time(),))
+                torrent_columns = {row["name"] for row in db.execute("PRAGMA table_info(torrent_tasks)")}
+                if torrent_columns:
+                    if "wanted_done" not in torrent_columns:
+                        db.execute("ALTER TABLE torrent_tasks ADD COLUMN wanted_done INTEGER")
+                    db.execute(DISPATCH_INDEX)
         except BaseException:
             self.db.close()
             raise
@@ -271,10 +286,10 @@ class Repository:
                 self._insert_job(db, source, media, uid(), operation, options)
 
     def job(self, job):
-        row = self.one(f"""SELECT j.*,s.batch,s.kind,s.reference,s.label,b.device,{SOURCE} AS origin
-            FROM jobs j JOIN sources s ON s.id=j.source JOIN batches b ON b.id=s.batch
-            LEFT JOIN auto_runs a ON a.batch_id=b.id
-            WHERE j.id=?""", (job,))
+        return self.decode_job(self.one(JOB_ROWS + " WHERE j.id=?", (job,)))
+
+    @staticmethod
+    def decode_job(row):
         if row:
             row["options"] = json.loads(row["options"])
             row["details"] = json.loads(row["details"])
@@ -392,8 +407,9 @@ class Repository:
                 self._insert_job(db, row["source"], item["id"], "phone",
                                  "download_and_convert", options)
 
-    def recent_parses(self):
-        return self.rows("""SELECT h.source, h.title, h.item_count, h.created, s.label
+    def recent_parses(self, *, include_items=False):
+        items = ", h.items" if include_items else ""
+        return self.rows(f"""SELECT h.source, h.title, h.item_count, h.created, s.label{items}
             FROM parse_history h JOIN sources s ON s.id=h.source JOIN batches b ON b.id=s.batch
             LEFT JOIN auto_runs a ON a.batch_id=b.id WHERE b.device IS NULL AND a.id IS NULL
             ORDER BY h.created DESC, h.rowid DESC LIMIT 20""")
@@ -419,27 +435,48 @@ class Repository:
             row = self.job(job)
             if not row or row["attempt"] != attempt:
                 return
-            db.execute("""INSERT OR IGNORE INTO assets(id,job,kind,path,name,mime,size,duration,sha256,created,category,source)
+            inserted = db.execute("""INSERT OR IGNORE INTO assets(id,job,kind,path,name,mime,size,duration,sha256,created,category,source)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (intent["id"], job, intent["kind"], intent["path"], intent["name"], intent["mime"],
                         intent["sizeBytes"], intent["durationMs"], intent["sha256"], intent["createdAt"],
                         intent.get("category", "media"), row["source"]))
+            if inserted.rowcount:
+                try:
+                    info = Path(intent["path"]).stat()
+                    expected = intent.get("fileSignature")
+                    if (stat.S_ISREG(info.st_mode) and info.st_size == intent["sizeBytes"]
+                            and (not expected or file_signature(info)[:4] == expected[:4])):
+                        db.execute("INSERT INTO asset_fingerprints VALUES (?,?)",
+                                   (intent["id"], dump(file_signature(info))))
+                except OSError:
+                    pass
             if media_complete:
                 db.execute("""UPDATE jobs SET state='completed',stage='completed',
                     version=version+1,updated=?,details=json_set(details,'$.percent',100,'$.errorCode',NULL)
                     WHERE id=? AND attempt=?""", (utc(), job, attempt))
                 self._event(db, job)
 
-    def recover(self):
-        for row in self.rows("SELECT * FROM assets WHERE status='published'"):
+    def recover(self, *, defer_legacy=False):
+        legacy, missing, changed = [], [], []
+        for row in self.rows("""SELECT a.id,a.path,a.size,a.sha256,f.signature FROM assets a
+            LEFT JOIN asset_fingerprints f ON a.id=f.id WHERE a.status='published'"""):
             try:
-                intact = (Path(row["path"]).stat().st_size == row["size"]
-                          and digest(Path(row["path"])) == row["sha256"])
+                info = Path(row["path"]).stat()
+                intact = stat.S_ISREG(info.st_mode) and info.st_size == row["size"]
             except OSError:
                 intact = False
             if not intact:
-                with self.write() as db:
-                    db.execute("UPDATE assets SET status='missing' WHERE id=?", (row["id"],))
+                missing.append((row["id"],))
+            elif not row["signature"]:
+                legacy.append(row)
+            elif dump(file_signature(info)) != row["signature"]:
+                changed.append(row)
+        if missing:
+            with self.write() as db:
+                db.executemany("UPDATE assets SET status='missing' WHERE id=?", missing)
+        self.verify_asset_fingerprints(changed)
+        if not defer_legacy:
+            self.verify_asset_fingerprints(legacy)
         for row in self.rows("""SELECT j.id,j.state,j.attempt,c.data
             FROM jobs j JOIN sources s ON s.id=j.source LEFT JOIN checkpoints c ON c.job=j.id
             LEFT JOIN auto_runs a ON a.batch_id=s.batch WHERE a.id IS NULL
@@ -456,6 +493,32 @@ class Repository:
             state = "cancelled" if row["state"] == "cancelling" else "paused"
             self.change(row["id"], row["attempt"], state=state, stage=state,
                         details={"pauseReason": "上次中断"})
+        return legacy if defer_legacy else []
+
+    def verify_asset_fingerprints(self, rows, stop=None):
+        for row in rows:
+            if stop is not None and stop.is_set():
+                return
+            path = Path(row["path"])
+            try:
+                info = path.stat()
+                signature = file_signature(info)
+                intact = (stat.S_ISREG(info.st_mode) and info.st_size == row["size"]
+                          and digest(path, stop=stop) == row["sha256"]
+                          and file_signature(path.stat()) == signature)
+            except OSError:
+                intact = False
+            if stop is not None and stop.is_set():
+                return
+            with self.write() as db:
+                if intact:
+                    db.execute("""INSERT OR REPLACE INTO asset_fingerprints
+                        SELECT id,? FROM assets WHERE id=? AND path=? AND sha256=? AND status='published'""",
+                               (dump(signature), row["id"], row["path"], row["sha256"]))
+                else:
+                    db.execute("""UPDATE assets SET status='missing'
+                        WHERE id=? AND path=? AND sha256=? AND status='published'""",
+                               (row["id"], row["path"], row["sha256"]))
 
     def public(self, row):
         opts, data = row["options"], row["details"]
@@ -470,15 +533,12 @@ class Repository:
     def snapshot(self, batch=None, device=None):
         args = (batch, device) if batch is not None else ()
         clause = "WHERE s.batch=? AND b.device=?" if batch is not None else ""
-        with self.lock:
-            ids = self.rows(f"""SELECT j.id FROM jobs j JOIN sources s ON j.source=s.id
-                JOIN batches b ON b.id=s.batch {clause} ORDER BY j.rowid DESC""", args)
-            return [self.job(item["id"]) for item in ids]
+        return [self.decode_job(row) for row in self.rows(f"{JOB_ROWS} {clause} ORDER BY j.rowid DESC", args)]
 
-    def latest_preview_error(self):
+    def latest_preview_error(self, history=None, jobs=None):
         outcome = self.one("SELECT job FROM home_outcome WHERE slot=1")
         if outcome:
-            row = self.job(outcome["job"])
+            row = self.job(outcome["job"]) if jobs is None else jobs.get(outcome["job"])
             return self.preview_failure(row)
         # Recover the latest outcome for databases written before it was recorded separately.
         row = self.one("""SELECT j.id,j.version,j.state,j.details,j.updated FROM jobs j
@@ -486,7 +546,8 @@ class Repository:
             LEFT JOIN auto_runs a ON a.batch_id=b.id
             WHERE j.operation IN (?,?,?) AND b.device IS NULL AND a.id IS NULL AND j.state IN ('completed','failed')
             ORDER BY j.updated DESC,j.rowid DESC LIMIT 1""", PREVIEW_OPERATIONS)
-        history = self.recent_parses()
+        if history is None:
+            history = self.recent_parses()
         if row and (not history or row["updated"] >= history[0]["created"]):
             row["details"] = json.loads(row["details"])
             return self.preview_failure(row)

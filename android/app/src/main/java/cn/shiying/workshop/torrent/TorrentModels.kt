@@ -66,6 +66,30 @@ data class TorrentTask(
     val updatedAt: Long = createdAt,
 )
 
+internal fun TorrentTask.isTorrentWorkEligible(): Boolean =
+    contentState in setOf("metadata", "queued", "downloading", "publishing") ||
+        contentState == "published" && shareState == "seeding"
+
+internal fun TorrentTask.contentStateAfterPause(): String =
+    if (contentState in setOf("downloading", "publishing")) "queued" else contentState
+
+internal fun TorrentTask.contentStateAfterResume(): String? = when {
+    contentState == "failed" && errorCode == "download" && policy.manifest && userIntent != "cancel" -> "queued"
+    userIntent == "pause" && isTorrentWorkEligible() -> contentState
+    else -> null
+}
+
+internal fun TorrentTask.matchesTorrentHashes(v1: String?, v2: String?): Boolean =
+    (infohashV1 == null || infohashV1 == v1) && (infohashV2 == null || infohashV2 == v2)
+
+internal fun TorrentTask.mergeProgress(sample: TorrentTask, force: Boolean = false): TorrentTask? {
+    val downloaded = maxOf(downloadedBytes, sample.downloadedBytes).coerceIn(0, selectedBytes)
+    val uploaded = maxOf(uploadedBytes, sample.uploadedBytes)
+    val seeded = maxOf(seedingSeconds, sample.seedingSeconds)
+    if (!force && downloaded == downloadedBytes && uploaded == uploadedBytes && seeded == seedingSeconds) return null
+    return copy(downloadedBytes = downloaded, uploadedBytes = uploaded, seedingSeconds = seeded, updatedAt = sample.updatedAt)
+}
+
 data class TorrentFileEntry(
     val fileIndex: Int,
     val relPath: String,

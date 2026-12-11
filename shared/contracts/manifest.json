@@ -9,9 +9,9 @@
   ],
   "sha256": {
     "presets.v1.json": "b899421e47c4aa3c1ad7ffdee7c43a9ce18ec1afce04a9f11babd40c35b1af2d",
-    "errors.zh-CN.json": "87620e56ccedf86952c486f37ccb381282d9874bd442e53c85399669b638bb53",
+    "errors.zh-CN.json": "2d11949c72fea94b649df494e5c88a99b9c75f3556232d0a38181b36945d7d5e",
     "job.v1.schema.json": "b2578c256e431c889c6853e3d7010d0dea2e2fb32feee02bb74df79115cfb889",
     "events.v1.schema.json": "a421633216546d547c3ca22ad376b27d4c737f28d62710c87b19bf0871a46fdf",
-    "lan-v1.openapi.json": "da579403f728b2218bb2eb421e78414755cc1c9e4acc81a95db683e63592130a"
+    "lan-v1.openapi.json": "1d0133aa7d1bdb48be5c0e75c913c1457168ccd113755d5e100fab694d200844"
   }
 }

@@ -6,7 +6,7 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock, Thread
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -28,7 +28,7 @@ from .lan.pairing import Pairing
 from .lan.server import LanServer, Network, private_networks
 from .media_tools import MediaTools
 from .platform_runtime import secret_store
-from .repository import ACTIVE, READY, Conflict, Repository
+from .repository import ACTIVE, READY, Conflict, Repository, utc
 from .scheduler import Scheduler
 from .torrent_manager import TorrentManager
 from .torrent_tools import TorrentTools
@@ -72,8 +72,12 @@ class EngineService:
         self.instance_id = str(uuid4())
         self.revision = 0
         self.state_lock = RLock()
+        self.sync_lock = RLock()
         self.events = deque(maxlen=EVENT_LIMIT)
         self.last_snapshot = None
+        self.sync_database = None
+        self.asset_scan = None
+        self.stop_asset_scan = Event()
         self.settings = settings if settings is not None else Settings(self.root / "settings.json")
         self.secrets, transform = secrets if secrets is not None else secret_store(self.root / "secrets")
         self.media = MediaTools(self.root, self.proxy)
@@ -82,7 +86,7 @@ class EngineService:
             lambda value: transform(value, decrypt=True).decode("utf-8"))
         try:
             self.auto_auth = AutoAuth(self.repo, clock)
-            self.repo.recover()
+            legacy_assets = self.repo.recover(defer_legacy=True)
             self.automation = AutoJobs(self.repo, self.root, self.settings, self.filtered_cookies, clock)
             with self.repo.write() as db:
                 db.execute("CREATE TABLE IF NOT EXISTS auto_queue_hidden (id TEXT PRIMARY KEY)")
@@ -97,8 +101,14 @@ class EngineService:
                 self.root, self.proxy, lifecycle_lock=self.torrents.lifecycle_lock,
                 before_replace=self._stop_torrent_worker_for_tools)
             self.scheduler = Scheduler(self.repo, self.payload, self.notify, host=host, data=self.root,
-                                       auto=self.automation, autostart=autostart)
+                                       auto=self.automation, maintenance=self.auto_auth.prune_login_limits,
+                                       autostart=autostart)
             self.torrents.recover()
+            if legacy_assets:
+                self.asset_scan = Thread(target=self.repo.verify_asset_fingerprints,
+                                         args=(legacy_assets, self.stop_asset_scan),
+                                         name="asset-fingerprints", daemon=True)
+                self.asset_scan.start()
         except BaseException:
             if repo is None:
                 self.repo.close()
@@ -114,7 +124,7 @@ class EngineService:
             return proxy
 
     def check_update(self):
-        return check_latest_release(self.product["version"], self.proxy(), allow_fake_ip=self.allow_fake_ip)
+        return check_latest_release(self.product["version"], **self.proxy(), allow_fake_ip=self.allow_fake_ip)
 
     def media_busy(self, rows=None):
         if rows is None:
@@ -156,7 +166,7 @@ class EngineService:
             self.revision += 1
             self.events.append({"revision": self.revision, "kind": kind, "value": value})
 
-    def lan_state(self):
+    def lan_state(self, devices=None):
         with self.lan.lock, self.pairing.lock:
             running = self.lan.running()
             code = self.pairing.code
@@ -164,7 +174,8 @@ class EngineService:
             valid = bool(running and code and self.pairing.attempts < 5 and self.pairing.clock() < deadline)
             return {"running": running, "address": self.lan.network.address if running else "",
                     "port": self.lan.port if running else None, "code": code if valid else None,
-                    "deadline": deadline if valid else 0, "devices": self.pairing.devices()}
+                    "deadline": deadline if valid else 0,
+                    "devices": self.pairing.devices() if devices is None else devices}
 
     @staticmethod
     def job_view(row):
@@ -175,37 +186,57 @@ class EngineService:
         }
 
     def home_view(self, history, jobs):
-        previews = [self.reopen_parse(row["source"]) for row in reversed(history)]
-        row = max((row for row in jobs if row["operation"] == "probe_file"
+        previews = [[row["source"], "url", row["label"], json.loads(row["items"])] for row in reversed(history)]
+        desktop_jobs = [row for row in jobs if row["origin"] == "desktop"]
+        row = max((row for row in desktop_jobs if row["operation"] == "probe_file"
                    and row["state"] == "completed" and "filePreview" in row["details"]),
                   key=lambda row: row["updated"], default=None)
         file = None
         if row:
             file = ["file_preview", [row["source"], row["details"]["filePreview"]]]
-        error = self.repo.latest_preview_error()
+        error = self.repo.latest_preview_error(history, {row["id"]: row for row in jobs})
         return {"previews": previews, "file": file, "error": error}
 
+    def _sync_database_view(self):
+        with self.repo.lock:
+            version = self.repo.db.total_changes, self.torrents.view_revision
+            now = utc()
+            if self.sync_database is not None:
+                cached_version, observed, expires, result = self.sync_database
+                if version == cached_version and now >= observed and (expires is None or now < expires):
+                    self.sync_database = cached_version, now, expires, result
+                    return result
+            rows = self.repo.snapshot()
+            history = self.repo.recent_parses(include_items=True)
+            devices = self.pairing.devices(now=now)
+            view = {
+                "jobs": [self.job_view(row) for row in rows if row["origin"] != "automation"],
+                "assets": {key: self.repo.assets(key) for key in ("media", "file")},
+                "history": [{key: value for key, value in row.items() if key != "items"} for row in history],
+                "home": self.home_view(history, rows),
+                "torrentSummary": self.torrents.active_counts(),
+                "torrentJobs": self.torrents.jobs(),
+                "torrentCollections": self.torrents.list_collections(check=False),
+            }
+            result = view, devices, self.media_busy(rows), self.torrents.busy()
+            self.sync_database = (version, now, min((row["expires"] for row in devices), default=None), result)
+            return result
+
     def sync(self, since=None):
-        lan = self.lan_state()
+        with self.sync_lock:
+            return self._sync(since)
+
+    def _sync(self, since):
+        database, devices, media_busy, torrent_busy = self._sync_database_view()
+        lan = self.lan_state(devices)
         with self.settings.lock:
             settings = {key: self.settings.get(key) for key in (*DEFAULTS, "destination")}
-        with self.torrents.lifecycle_lock:
-            torrent_tools = self.torrent_tools_status()
-            torrent_summary = self.torrents.active_counts()
-        torrent_jobs = self.torrents.jobs()
-        torrent_collections = self.torrents.list_collections(check=False)
-        with self.repo.lock, self.state_lock:
-            rows = self.repo.snapshot()
-            media = self.media_status(rows)
-            history = self.repo.recent_parses()
-            view = {"instanceId": self.instance_id, "jobs": [self.job_view(row) for row in rows
-                                                            if row["origin"] != "automation"],
-                    "assets": {key: self.repo.assets(key) for key in ("media", "file")},
-                    "history": history, "settings": settings, "lan": lan, "product": self.product,
-                    "home": self.home_view(history, [row for row in rows if row["origin"] == "desktop"]),
-                    "toolsReady": media["ready"], "mediaTools": media,
-                    "torrentTools": torrent_tools, "torrentSummary": torrent_summary,
-                    "torrentJobs": torrent_jobs, "torrentCollections": torrent_collections}
+        torrent_tools = self.torrent_tools.status(busy=torrent_busy)
+        media = self.media.status(busy=media_busy)
+        with self.state_lock:
+            view = database | {"instanceId": self.instance_id, "settings": settings, "lan": lan,
+                               "product": self.product, "toolsReady": media["ready"], "mediaTools": media,
+                               "torrentTools": torrent_tools}
             changed = view != self.last_snapshot
             if changed:
                 self.last_snapshot = view
@@ -321,6 +352,7 @@ class EngineService:
             self.scheduler.wake.set()
 
     def close(self):
+        self.stop_asset_scan.set()
         self.begin_stop()
         self.media.close()
         self.torrent_tools.close()
@@ -329,6 +361,8 @@ class EngineService:
             self.auto_http.close()
         self.lan.close()
         self.scheduler.shutdown(timeout=12)
+        if self.asset_scan:
+            self.asset_scan.join()
         if self.owns_repo:
             self.repo.close()
 
@@ -516,20 +550,23 @@ class EngineService:
     def test_connection(self):
         self.submit([("connection", "推特连接测试", "https://x.com/")])
 
-    def set_proxy(self, mode, value):
+    def set_proxy(self, mode, value, username=None, password=None):
         if mode not in ("manual", "system", "direct") or not isinstance(value, str) or len(value) > 2048:
+            raise ValueError("代理设置无效。")
+        if any(item is not None and (not isinstance(item, str) or len(item) > 512) for item in (username, password)):
             raise ValueError("代理设置无效。")
         with self.torrents.state_lock:
             with self.settings.lock:
                 old_display = display = self.settings.get("proxyAddress")
-                if mode == "manual" and (value != old_display or not value):
-                    normalized = proxy_url(value)
+                if mode == "manual" and (value != old_display or not value or username or password):
+                    normalized = proxy_url(value, username=username or None, password=password or None)
                     parsed = urlsplit(normalized)
                     host = parsed.hostname
                     if ":" in host:
                         host = "[" + host + "]"
                     display = f"{parsed.scheme}://{host}:{parsed.port}"
-                    self.secrets.write("proxy.dpapi", normalized if parsed.username is not None else "")
+                    if parsed.username is not None or display != old_display:
+                        self.secrets.write("proxy.dpapi", normalized if parsed.username is not None else "")
                 self.settings.update(proxyMode=mode, proxyAddress=display)
             self.torrents.network_changed()
 

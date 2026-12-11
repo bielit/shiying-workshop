@@ -14,7 +14,7 @@ from urllib.request import getproxies, getproxies_environment
 from shared.engine.errors import MediaError, diagnostic_host
 from shared.engine.transport import Transport, proxy_url
 
-from .publish import RESERVED, clean_name
+from shared.engine.filenames import clean_name, reserved_name
 
 MAX_METADATA = 8 * 1024**2
 MAX_FILES = 10_000
@@ -219,7 +219,7 @@ def _segment(text):
             or any(char in '<>:"/\\|?*' for char in normalized)
             or len(normalized.encode("utf-16-le")) > 510
             or normalized.split(".")[0].rstrip().casefold() == "clock$"
-            or RESERVED.fullmatch(normalized.split(".")[0].rstrip())):
+            or reserved_name(normalized)):
         raise ValueError("种子包含不安全的 Windows 路径")
     return normalized.casefold()
 

@@ -1,17 +1,21 @@
+import io
 import json
 import os
 import unittest
 from concurrent.futures import Future
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
+from desktop.app.service import EngineService
 from desktop.app.update_check import (
+    LATEST_RELEASE_API,
     PROJECT_URL,
     RELEASES_URL,
-    check_latest_release,
     is_newer_version,
     parse_release_payload,
     parse_version,
@@ -21,32 +25,20 @@ from desktop.app.update_check import (
 from desktop.app.ui.settings import ABOUT, SettingsView
 
 
-class _FakeResponse:
-    def __init__(self, status, body):
-        self.status = status
-        self._body = body
+class _Socket:
+    def __init__(self, *responses):
+        self.responses = iter(responses)
+        self.sent = bytearray()
         self.closed = False
 
-    def read(self, size=None):
-        return self._body if size is None else self._body[:size]
+    def sendall(self, data):
+        self.sent.extend(data)
+
+    def makefile(self, *_):
+        return io.BytesIO(next(self.responses))
 
     def close(self):
         self.closed = True
-
-
-class _FakeTransport:
-    def __init__(self, response):
-        self._response = response
-
-    def __call__(self, proxy, *, timeout=8.0, allow_fake_ip=True):
-        self.proxy = proxy
-        self.timeout = timeout
-        return self
-
-    def open(self, url, headers=None, method="GET", timeout=None):
-        self.url = url
-        self.headers = headers
-        return self._response
 
 
 class _FakePreferences:
@@ -116,16 +108,40 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertFalse(is_newer_version("0.2.2", "0.2.2"))
         self.assertFalse(is_newer_version("0.2.1", "0.2.2"))
         self.assertEqual(
-            safe_release_url("https://github.com/bielit/shiying-workshop/releases/tag/v0.3.0"),
-            "https://github.com/bielit/shiying-workshop/releases/tag/v0.3.0",
+            safe_release_url("https://github.com/bielit/zhicun/releases/tag/v0.3.0"),
+            "https://github.com/bielit/zhicun/releases/tag/v0.3.0",
         )
         self.assertEqual(safe_release_url("https://evil.example.com/download"), RELEASES_URL)
+        for url in (
+            "https://github.com/bielit/shiying-workshop/releases/tag/v0.3.0",
+            RELEASES_URL + "-other",
+            PROJECT_URL + "/issues",
+            RELEASES_URL + "/../issues",
+            RELEASES_URL + "/%2e%2e/issues",
+            RELEASES_URL.replace("github.com", "github.com:8443"),
+            RELEASES_URL.replace("github.com", "github.com:bad"),
+        ):
+            self.assertEqual(safe_release_url(url), RELEASES_URL)
         self.assertEqual(summarize_notes("line1\n\n  line2  \n"), "line1\nline2")
+
+    def test_shared_version_contract(self):
+        fixtures = Path(__file__).resolve().parents[2] / "shared/tests/fixtures/update_versions.tsv"
+        for row in fixtures.read_text(encoding="utf-8").splitlines():
+            if row.startswith("#"):
+                continue
+            latest, current, valid_latest, valid_current, newer = row.split("\t")
+            with self.subTest(latest=latest, current=current):
+                self.assertEqual(bool(parse_version(latest)), valid_latest == "1")
+                self.assertEqual(bool(parse_version(current)), valid_current == "1")
+                self.assertEqual(is_newer_version(latest, current), newer == "1")
+                if valid_latest == "0":
+                    with self.assertRaises(ValueError):
+                        parse_release_payload({"tag_name": latest}, current)
 
     def test_parse_and_fetch_latest_release(self):
         payload = {
             "tag_name": "v0.3.0",
-            "html_url": "https://github.com/bielit/shiying-workshop/releases/tag/v0.3.0",
+            "html_url": "https://github.com/bielit/zhicun/releases/tag/v0.3.0",
             "published_at": "2026-12-11T08:00:00Z",
             "body": "新增磁力下载与关于页。",
         }
@@ -135,18 +151,35 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertEqual(parsed["publishedDate"], "2026-12-11")
         self.assertEqual(parsed["projectUrl"], PROJECT_URL)
 
-        response = _FakeResponse(200, json.dumps(payload).encode("utf-8"))
-        transport = _FakeTransport(response)
-        result = check_latest_release("0.2.2", {"mode": "direct"}, transport_cls=transport)
-        self.assertTrue(result["hasUpdate"])
-        self.assertTrue(response.closed)
-
-        same = check_latest_release(
-            "0.3.0",
-            {"mode": "direct"},
-            transport_cls=_FakeTransport(_FakeResponse(200, json.dumps(payload).encode("utf-8"))),
-        )
-        self.assertFalse(same["hasUpdate"])
+        body = json.dumps(payload).encode("utf-8")
+        reply = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+        for mode, endpoint in (("direct", ("192.0.2.10", 443)),
+                               ("system", ("system-proxy.example", 8080)),
+                               ("manual", ("manual-proxy.example", 8181))):
+            with self.subTest(mode=mode):
+                proxy = {"mode": mode}
+                if mode == "manual":
+                    proxy["url"] = "http://manual-proxy.example:8181"
+                sock = _Socket(reply) if mode == "direct" else _Socket(b"HTTP/1.1 200 OK\r\n\r\n", reply)
+                tls = SimpleNamespace(wrap_socket=lambda stream, **_: stream)
+                service = SimpleNamespace(proxy=lambda: proxy, product={"version": "0.2.2"}, allow_fake_ip=True)
+                with (
+                    patch("desktop.app.update_check.system_route", return_value="http://system-proxy.example:8080") as resolver,
+                    patch("shared.engine.transport.socket.create_connection", return_value=sock) as dial,
+                    patch("shared.engine.transport.tls_context", return_value=tls),
+                    patch("shared.engine.transport.addresses", return_value=["192.0.2.10"]),
+                ):
+                    self.assertTrue(EngineService.check_update(service)["hasUpdate"])
+                dial.assert_called_once_with(endpoint, 8.0)
+                if mode == "system":
+                    resolver.assert_called_once_with(LATEST_RELEASE_API)
+                else:
+                    resolver.assert_not_called()
+                self.assertEqual(b"CONNECT api.github.com:443" in sock.sent, mode != "direct")
+                self.assertIn(b"GET /repos/bielit/zhicun/releases/latest HTTP/1.1", sock.sent)
+                self.assertRegex(sock.sent, rb"(?m)^(?i:user-agent): Zhicun/0\.2\.2\r?$")
+                self.assertTrue(sock.closed)
+        self.assertFalse(parse_release_payload(payload, "0.3.0")["hasUpdate"])
 
     def test_about_tab_shows_update_result(self):
         app = QApplication.instance() or QApplication([])
@@ -157,7 +190,7 @@ class UpdateCheckTests(unittest.TestCase):
             "hasUpdate": True,
             "publishedDate": "2026-12-11",
             "notes": "新增磁力下载与关于页面。",
-            "releaseUrl": "https://github.com/bielit/shiying-workshop/releases/tag/v0.3.0",
+            "releaseUrl": "https://github.com/bielit/zhicun/releases/tag/v0.3.0",
             "projectUrl": PROJECT_URL,
         })
         view = SettingsView(_FakeController(future), lambda: None)

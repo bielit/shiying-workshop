@@ -11,7 +11,7 @@ from uuid import UUID
 from shared.engine.contracts import ERRORS
 from shared.engine.errors import MediaError, describe
 
-from .config import data_dir, media_tool
+from .config import DEFAULT_DOWNLOAD_FOLDER, data_dir, media_tool
 from .publish import publish
 from .repository import ACTIVE, FINISHED, PARSE_OPERATIONS, Conflict
 from .worker_host import WorkerHost, fetch_cover
@@ -53,12 +53,13 @@ def selection(item, options):
 
 class Scheduler:
     def __init__(self, repo, make_payload, notify=lambda *_: None, *, host=None,
-                 data=None, ffprobe=None, auto=None, autostart=True):
+                 data=None, ffprobe=None, auto=None, maintenance=lambda: None, autostart=True):
         self.repo, self.make_payload, self.notify = repo, make_payload, notify
         self.data = data_dir(data)
         self.ffprobe = media_tool("ffprobe") if ffprobe is None else ffprobe
         self.host = host or WorkerHost(self.data)
         self.auto = auto
+        self.maintenance = maintenance
         self.stop_dispatch = threading.Event()
         self.force = threading.Event()
         self.wake = threading.Event()
@@ -81,6 +82,7 @@ class Scheduler:
             self.wake.clear()
 
     def dispatch(self):
+        self.maintenance()
         with self.lock:
             if self.auto:
                 self.auto.files.sweep()
@@ -278,14 +280,14 @@ class Scheduler:
         if output.parent != (self.data / "work" / job).resolve():
             raise MediaError("DESTINATION")
         opts = row["options"]
-        folder = opts.get("destination", str(self.data / "downloads"))
+        folder = opts.get("destination", str(self.data / DEFAULT_DOWNLOAD_FOLDER))
         title = opts.get("title", row["label"])
         if row["operation"] == "download_file":
             publish(self.repo, job, attempt, output, folder, result["filename"], ffprobe,
-                    result["sha256"], file_mime=result["mime"])
+                    result["sha256"], file_mime=result["mime"], consume=True, signature=result.get("fileSignature"))
             return
         publish(self.repo, job, attempt, output, folder, title, ffprobe, result["sha256"],
-                original_extension=result.get("originalExtension"))
+                original_extension=result.get("originalExtension"), consume=True, signature=result.get("fileSignature"))
         if opts.get("cover") == "save" and opts.get("coverPath"):
             try:
                 cover = Path(opts["coverPath"]).resolve()

@@ -15,19 +15,14 @@ from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 
 from .errors import MediaError, describe
+from .file_types import FILE_GROUPS, MEDIA_SUFFIXES
+from .filenames import clean_name
 from .policy import check_dash, check_hls, check_metadata, check_mp4
+from .transport import NETWORK_TIMEOUT
 
 BLOCK = 65536
 MIN_PARALLEL = 1024**2
 CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
-FILE_GROUPS = {
-    "压缩包": "zip rar 7z tar gz bz2 xz",
-    "安装包": "apk xapk apks exe msi dmg",
-    "文档": "pdf doc docx xls xlsx ppt pptx txt md epub csv",
-    "图片": "jpg jpeg png webp gif bmp svg ico",
-    "音频": "mp3 m4a flac wav ogg aac",
-    "视频": "mp4 mkv webm mov avi flv",
-}
 TRANSIENT = {"NETWORK", "SERVER", "RATE_LIMIT"}
 
 
@@ -42,7 +37,7 @@ def file_metadata(res, ranges, total):
     message["Content-Disposition"] = header
     name = unquote(extended[1].strip(), encoding="utf-8") if extended else message.get_filename()
     name = (name or unquote(urlsplit(res.url).path.rsplit("/", 1)[-1])).replace("\\", "/").rsplit("/", 1)[-1]
-    name = re.sub(r'[<>:"|?*\x00-\x1f\x7f]', "_", name).strip(" .") or "下载文件"
+    name = clean_name(name, fallback="下载文件", replace_hash=False)
     suffix = file_extension(name)
     etag = res.headers.get("ETag")
     modified = res.headers.get("Last-Modified")
@@ -94,9 +89,6 @@ def probe_file(url, net, headers=None):
     with net.open(url, headers=headers, method="HEAD", timeout=5) as res:
         return file_metadata(res, False, response_length(res))
 
-
-MEDIA_SUFFIXES = frozenset((FILE_GROUPS["视频"] + " " + FILE_GROUPS["音频"]
-                            + " m3u8 mpd ts mpeg mpg m4v wma wmv opus aiff aif 3gp asf mpegts").split())
 
 
 def media_file(info, head=b""):
@@ -158,9 +150,21 @@ class Control:
             raise MediaError(self.reason)
 
 
-def digest(path):
+def digest(path, *, stop=None):
     with Path(path).open("rb") as src:
-        return hashlib.file_digest(src,"sha256").hexdigest()
+        if stop is None:
+            return hashlib.file_digest(src, "sha256").hexdigest()
+        checksum = hashlib.sha256()
+        while not stop.is_set():
+            block = src.read(1024 * 1024)
+            if not block:
+                return checksum.hexdigest()
+            checksum.update(block)
+    return None
+
+
+def file_signature(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
 def key(text):
@@ -234,6 +238,9 @@ class Downloader:
         old = self._file(state)
         if reuse and old and state.get("sha256") and digest(old)==state["sha256"]:
             self._file_size(old.stat().st_size)
+            if self.admit_file:
+                with old.open("rb") as content:
+                    self.admit_file(info, content.read(4096))
             return {"path":str(old),"sizeBytes":old.stat().st_size,"sha256":state["sha256"]}
         offset = old.stat().st_size if old else 0
         validator = state.get("etag") or (state.get("modified") if state.get("total") else None)
@@ -357,11 +364,12 @@ class Downloader:
         info = probed if probed is not None else self._retry(lambda: probe_file(url, self.net, headers), max_retries)
         self._file_size(info["sizeBytes"])
         self.control.check()
-        if expected_filename is not None and expected_filename != info["filename"]:
+        if (expected_filename is not None
+                and clean_name(expected_filename, fallback="下载文件", replace_hash=False) != info["filename"]):
             raise MediaError("SOURCE_CHANGED")
         identity = key(json.dumps([url, name, media, headers, info["etag"], info["lastModified"],
                                    info["sizeBytes"]], sort_keys=True))
-        if threads > 1 and info["supportsMultiThread"] and self.admit_file is None and (
+        if threads > 1 and info["supportsMultiThread"] and (
                 self.work_budget is None or self.work_budget - self.used >= 2 * info["sizeBytes"]):
             try:
                 result = self._parallel(url, identity, headers, info, media, threads, max_retries)
@@ -381,6 +389,9 @@ class Downloader:
         state = read_state(statepath)
         old = self._file(state)
         if old and state.get("sha256") and self._verified_hash(old, media) == state["sha256"]:
+            if self.admit_file:
+                with old.open("rb") as content:
+                    self.admit_file(info, content.read(4096))
             return {"path": str(old), "sizeBytes": old.stat().st_size, "sha256": state["sha256"]}
         prefix = state.get("prefix", "") if validator else ""
         if not re.fullmatch(r"[0-9a-f]{32}", prefix):
@@ -423,7 +434,7 @@ class Downloader:
                     request = {**headers, "Range": f"bytes={start + count}-{end - 1}"}
                     if validator:
                         request["If-Range"] = validator
-                    with self.net.open(url, headers=request, timeout=5) as res, self.control.reading(res):
+                    with self.net.open(url, headers=request, timeout=NETWORK_TIMEOUT) as res, self.control.reading(res):
                         if res.status == 200 and self._same_representation(res, info, response_length(res)):
                             raise RangeIgnored()
                         match = CONTENT_RANGE.fullmatch(res.headers.get("Content-Range", ""))
@@ -450,6 +461,8 @@ class Downloader:
                                     block = res.read(min(BLOCK, end - start - count))
                                     if not block:
                                         raise MediaError("NETWORK")
+                                    if self.admit_file and i == 0 and count == 0:
+                                        self.admit_file(file_metadata(res, True, total), block)
                                     self._space(len(block))
                                     dst.write(block)
                                     count += len(block)
@@ -480,6 +493,9 @@ class Downloader:
                 if path.stat().st_size != ends[i] - starts[i]:
                     raise MediaError("DAMAGED")
                 with path.open("rb") as src:
+                    if self.admit_file and i == 0:
+                        self.admit_file(info, src.read(4096))
+                        src.seek(0)
                     while block := src.read(BLOCK):
                         self.control.check()
                         self._space(len(block))
@@ -487,7 +503,7 @@ class Downloader:
                         joined.update(block)
             dst.flush()
             os.fsync(dst.fileno())
-        sha = self._verified_hash(output, media)
+        sha = self._verified_hash(output, media) if media else joined.hexdigest()
         if output.stat().st_size != total or joined.hexdigest() != sha:
             raise MediaError("DAMAGED")
         save(statepath, {"file": output.name, "sha256": sha})

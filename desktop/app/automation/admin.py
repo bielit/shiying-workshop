@@ -1,4 +1,4 @@
-"""Same-origin administration routes and the three bundled browser resources."""
+"""Same-origin administration routes and bundled browser resources."""
 import hmac
 
 from fastapi import Request
@@ -20,6 +20,8 @@ STATIC = {
     "/admin/": ("index.html", "text/html"),
     "/admin/admin.css": ("admin.css", "text/css"),
     "/admin/admin.js": ("admin.js", "text/javascript"),
+    "/admin/logo.png": ("logo.png", "image/png"),
+    "/admin/favicon.png": ("favicon.png", "image/png"),
 }
 
 
@@ -244,8 +246,9 @@ def mount_admin(app, engine, base, mode, active):
     @app.put(ADMIN + "/proxy")
     async def proxy(request: Request):
         admin(request, write=True)
-        data = await json_body(request, {"mode", "address"})
-        await run_in_threadpool(engine.set_proxy, data.get("mode"), data.get("address", ""))
+        data = await json_body(request, {"mode", "address", "username", "password"})
+        await run_in_threadpool(engine.set_proxy, data.get("mode"), data.get("address", ""),
+                                data.get("username"), data.get("password"))
         return Response(status_code=204)
 
     @app.post(ADMIN + "/proxy/test")

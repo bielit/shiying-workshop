@@ -95,7 +95,6 @@ data class PreviewMedia(
     val key: String,
     val title: String,
     val source: SourceLink? = null,
-    val localPath: String? = null,
     val details: JSONObject = JSONObject()
 ) {
     val mediaId get() = details.optString("id")
