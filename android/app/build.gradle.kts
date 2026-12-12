@@ -71,7 +71,7 @@ android {
     buildToolsVersion = "36.1.0"
     defaultConfig {
         applicationId = "cn.zhicun.app"
-        minSdk = 29
+        minSdk = 33
         targetSdk = 36
         versionCode = productVersionCode
         versionName = productVersionName

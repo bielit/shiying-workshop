@@ -53,6 +53,12 @@ class ReleaseInterfaces(unittest.TestCase):
         self.assertIn("BuildConfig.VERSION_NAME", (SOURCE_ROOT / "android/app/src/main/java/cn/shiying/workshop/"
                                                          "ui/SettingsScreen.kt").read_text(encoding="utf-8"))
 
+    def test_android_min_sdk_matches_apk_verifier(self):
+        gradle = (SOURCE_ROOT / "android/app/build.gradle.kts").read_text(encoding="utf-8")
+        verifier = (SOURCE_ROOT / "android/scripts/verify-apk.ps1").read_text(encoding="utf-8-sig")
+        self.assertRegex(gradle, r"(?m)^\s*minSdk\s*=\s*33\s*$")
+        self.assertIn("Add-Check '最低 Android API 33' ($report.minSdk -eq '33')", verifier)
+
     def test_portable_whitelist_and_launcher(self):
         script = SOURCE_ROOT / "desktop/scripts/package-win.ps1"
         content = script.read_text(encoding="utf-8-sig")

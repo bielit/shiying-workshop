@@ -111,7 +111,7 @@ try {
             Add-Check '正式发布仅限 arm64' ($Abi -eq 'arm64') $Abi
             Add-Check '与原发布证书一致' ($signers.Count -eq 1 -and $signers[0] -ceq $releaseSigner) $report.signerSha256
         }
-        Add-Check '最低 Android API 29' ($report.minSdk -eq '29') $report.minSdk
+        Add-Check '最低 Android API 33' ($report.minSdk -eq '33') $report.minSdk
         Add-Check '目标 Android API 36' ($report.targetSdk -eq '36') $report.targetSdk
         $exactAbis = $report.abis.Count -eq $abis.Count -and @(Compare-Object $abis $report.abis).Count -eq 0
         Add-Check "ABI 范围（$Abi）" $exactAbis ($report.abis -join ', ')

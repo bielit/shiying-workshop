@@ -9,6 +9,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from email.message import Message
+from email.utils import format_datetime, parsedate_to_datetime
 from urllib.parse import unquote
 from pathlib import Path
 from urllib.error import HTTPError
@@ -30,6 +31,19 @@ def file_extension(name):
     return Path(name).suffix.removeprefix(".").lower()
 
 
+def _validator(etag, modified):
+    """Choose a strong entity tag or a valid HTTP modification date for If-Range."""
+    if re.fullmatch(r'"[!#-~\x80-\xff]*"', etag or ""):
+        return "ETag", etag
+    if modified:
+        try:
+            if format_datetime(parsedate_to_datetime(modified), usegmt=True) == modified:
+                return "Last-Modified", modified
+        except (ValueError, OverflowError):
+            pass
+    return None, None
+
+
 def file_metadata(res, ranges, total):
     header = res.headers.get("Content-Disposition", "")
     extended = re.search(r"(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)", header, re.I)
@@ -46,7 +60,8 @@ def file_metadata(res, ranges, total):
         "mime": res.headers.get("Content-Type", "application/octet-stream").split(";", 1)[0].strip()
         or "application/octet-stream",
         "acceptRanges": res.headers.get("Accept-Ranges"), "supportsRange": ranges,
-        "supportsMultiThread": bool(ranges and total is not None and total >= MIN_PARALLEL),
+        "supportsMultiThread": bool(ranges and total is not None and total >= MIN_PARALLEL
+                                    and _validator(etag, modified)[1]),
         "etag": etag, "lastModified": modified,
         "category": next((group for group, extensions in FILE_GROUPS.items()
                           if suffix in extensions.split()), "其他"),
@@ -243,7 +258,7 @@ class Downloader:
                     self.admit_file(info, content.read(4096))
             return {"path":str(old),"sizeBytes":old.stat().st_size,"sha256":state["sha256"]}
         offset = old.stat().st_size if old else 0
-        validator = state.get("etag") or (state.get("modified") if state.get("total") else None)
+        header, validator = _validator(state.get("etag"), state.get("modified") if state.get("total") else None)
         resume = bool(offset and validator and not state.get("sha256"))
         headers = request_headers(headers)
         self.control.check()
@@ -258,7 +273,7 @@ class Downloader:
             match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",res.headers.get("Content-Range",""))
             valid = (match and int(match[1])==offset and int(match[2])+1==int(match[3])
                      and (not state.get("total") or int(match[3])==state["total"])
-                     and validator==res.headers.get("ETag" if state.get("etag") else "Last-Modified"))
+                     and validator == res.headers.get(header))
             if not valid:
                 res.close()
                 resume = False
@@ -279,8 +294,7 @@ class Downloader:
             if resume and total!=int(match[3]):
                 raise MediaError("SOURCE_CHANGED")
             path = old if resume else self.root/(uuid.uuid4().hex+".part")
-            etag = res.headers.get("ETag","")
-            state = {"file":path.name,"total":total,"etag":etag if re.fullmatch(r'"[^"]*"',etag) else None,
+            state = {"file":path.name,"total":total,"etag":res.headers.get("ETag"),
                      "modified":res.headers.get("Last-Modified")}
             count, start = offset, time.monotonic()
             with path.open("ab" if resume else "xb") as dst:
@@ -330,15 +344,8 @@ class Downloader:
                 sha.update(block)
         return sha.hexdigest()
 
-    @staticmethod
-    def _validator(info):
-        etag = info["etag"] or ""
-        if re.fullmatch(r'"[^"]*"', etag):
-            return "ETag", etag
-        return "Last-Modified", info["lastModified"]
-
     def _same_representation(self, res, info, total):
-        header, validator = self._validator(info)
+        header, validator = _validator(info["etag"], info["lastModified"])
         return ((info["sizeBytes"] is None or total is None or total == info["sizeBytes"])
                 and (not validator or res.headers.get(header) == validator))
 
@@ -384,7 +391,10 @@ class Downloader:
 
     def _parallel(self, url, identity, headers, info, media, threads, retries):
         total = info["sizeBytes"]
-        _, validator = self._validator(info)
+        _, validator = _validator(info["etag"], info["lastModified"])
+        if not validator:
+            # A caller may supply cached probe flags. Never join unvalidated parts.
+            return None
         statepath = self.root / (key(f"{identity}:parallel:{threads}") + ".json")
         state = read_state(statepath)
         old = self._file(state)
@@ -393,7 +403,7 @@ class Downloader:
                 with old.open("rb") as content:
                     self.admit_file(info, content.read(4096))
             return {"path": str(old), "sizeBytes": old.stat().st_size, "sha256": state["sha256"]}
-        prefix = state.get("prefix", "") if validator else ""
+        prefix = state.get("prefix", "")
         if not re.fullmatch(r"[0-9a-f]{32}", prefix):
             prefix = uuid.uuid4().hex
             save(statepath, {"prefix": prefix})
@@ -403,7 +413,7 @@ class Downloader:
         starts = [0, *ends[:-1]]
         notes = [p.with_suffix(p.suffix + ".json") for p in paths]
         for i, (path, note) in enumerate(zip(paths, notes)):
-            saved = read_state(note).get("receivedBytes", 0) if validator else 0
+            saved = read_state(note).get("receivedBytes", 0)
             if path.is_file() and not path.is_symlink() and 0 <= saved <= ends[i] - starts[i]:
                 if path.stat().st_size >= saved:
                     received[i] = saved
@@ -431,9 +441,7 @@ class Downloader:
                     return
                 update(i, count, 1, force=True)
                 try:
-                    request = {**headers, "Range": f"bytes={start + count}-{end - 1}"}
-                    if validator:
-                        request["If-Range"] = validator
+                    request = {**headers, "Range": f"bytes={start + count}-{end - 1}", "If-Range": validator}
                     with self.net.open(url, headers=request, timeout=NETWORK_TIMEOUT) as res, self.control.reading(res):
                         if res.status == 200 and self._same_representation(res, info, response_length(res)):
                             raise RangeIgnored()
